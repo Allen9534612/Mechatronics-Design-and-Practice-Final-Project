@@ -1134,9 +1134,52 @@ void loop() {
             irBall.present = est.valid;
             lastDistMm = est.distMm;
             lastValidZones = valid_zone_count;
+            // 兩層濾波，互補：
+            // 1. 單幀突波丟棄——跟上次濾波值比，單幀跳超過 BALL_MAX_JUMP_MM
+            //    就不採用，先存成「待確認」；下一幀若還落在待確認位置附近，
+            //    判定是球真的移動過去（不是單幀異常），直接採用新位置，不
+            //    經指數平滑（避免真的快速移動被拖慢）。只有真正異常的那一
+            //    幀被丟棄，正常情況下完全不影響延遲。
+            // 2. 指數平滑——球卡在格點邊界附近時，重心估計會在兩個鄰近的
+            //    離散值之間來回跳（不是單幀異常，是持續性的雙態雜訊，提高
+            //    強度門檻沒用），平滑把它壓掉。
+            // 沒偵測到球時兩層都重置，避免把消失期間的位移當成瞬間移動。
+            static float ballFx = 0.0f, ballFy = 0.0f;
+            static bool ballFHasLast = false;
+            static float ballPendingX = 0.0f, ballPendingY = 0.0f;
+            static bool ballHasPending = false;
             if (est.valid) {
-                irBall.x = est.xMm;
-                irBall.y = est.yMm;
+                float rawX = est.xMm, rawY = est.yMm;
+                if (!ballFHasLast) {
+                    ballFx = rawX;
+                    ballFy = rawY;
+                    ballFHasLast = true;
+                } else if (hypotf(rawX - ballFx, rawY - ballFy) >
+                           BALL_MAX_JUMP_MM) {
+                    if (ballHasPending &&
+                        hypotf(rawX - ballPendingX, rawY - ballPendingY) <
+                            BALL_MAX_JUMP_MM) {
+                        // 連續兩幀都落在同一個新位置，是真的移動，直接採用。
+                        ballFx = rawX;
+                        ballFy = rawY;
+                        ballHasPending = false;
+                    } else {
+                        ballPendingX = rawX;
+                        ballPendingY = rawY;
+                        ballHasPending = true;
+                    }
+                } else {
+                    ballFx = BALL_POSITION_ALPHA * rawX +
+                             (1 - BALL_POSITION_ALPHA) * ballFx;
+                    ballFy = BALL_POSITION_ALPHA * rawY +
+                             (1 - BALL_POSITION_ALPHA) * ballFy;
+                    ballHasPending = false;
+                }
+                irBall.x = ballFx;
+                irBall.y = ballFy;
+            } else {
+                ballFHasLast = false;
+                ballHasPending = false;
             }
 
             // DATA 只是給 GUI 畫熱圖，節流以免阻塞 loop()；估測不受影響。
@@ -1148,8 +1191,22 @@ void loop() {
                 lastData = nowMs;
 
                 // DATA 的球位置用格點座標（heatmap.py 繪圖用），無球為 -1。
-                float center_x = est.valid ? est.gridX : -1.0f;
-                float center_y = est.valid ? est.gridY : -1.0f;
+                // 用濾波後的 irBall.x/y（跟 est.gridX/gridY 同一個感測器座標
+                // 系）反推格點座標，而不是直接用未濾波的 est.gridX/gridY，
+                // 否則熱圖上畫的球位置還是會抖動，跟控制迴圈實際用的濾波後
+                // 位置不一致。gridToMm() 的反函數，distMm 用目前量到的距離
+                // 近似（跟 heatmap.py 的 platform_mm_to_grid() 做法一致）。
+                float center_x = -1.0f, center_y = -1.0f;
+                if (est.valid && est.distMm > 0.0f) {
+                    float n = (float)irSensor.current_grid_size;
+                    float pitchDeg = TOF_FOV_DEG / n;
+                    center_x =
+                        degrees(atan2f(irBall.x, est.distMm)) / pitchDeg +
+                        (n - 1) / 2.0f;
+                    center_y =
+                        degrees(atan2f(irBall.y, est.distMm)) / pitchDeg +
+                        (n - 1) / 2.0f;
+                }
 
                 Serial.print("DATA,");
                 Serial.print(irSensor.current_grid_size);
@@ -1164,6 +1221,7 @@ void loop() {
                 Serial.print(center_x);
                 Serial.print(",");
                 Serial.println(center_y);
+
                 uint32_t dms = millis() - nowMs;
                 if (dataAvgMs == 0.0f) dataAvgMs = (float)dms;
                 dataAvgMs += 0.1f * (dms - dataAvgMs);

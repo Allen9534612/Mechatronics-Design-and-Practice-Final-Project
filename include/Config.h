@@ -71,10 +71,46 @@ static constexpr float BALL_SPIKE_JUMP_LOG10_8X8 = 1.0f;
 static constexpr float BALL_RISE_LOG10_8X8 = 0.6f;
 static constexpr float BALL_MIN_PEAK_LOG10_8X8 = 2.9f;
 static constexpr int BALL_MIN_ZONES_8X8 = 3;
-static constexpr float BALL_SPIKE_JUMP_LOG10_4X4 = 1.0f;
-static constexpr float BALL_RISE_LOG10_4X4 = 0.0f;
-static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.3f;
+// 2026-12-02：球在正中心時量到中間 2x2 強度 2.70~3.44、背景只有 0.3~2.1，
+// 最亮的那一格跟 8 鄰居中位數差到 1.49，超過原本的 1.0，被當成鏡面尖峰整
+// 格濾掉，導致偵測斷斷續續（濾掉最亮點後，剩下的有時候過 MIN_PEAK、有時
+// 候不過）。調鬆到 2.0，給球的訊號留餘裕；文件記錄的鏡面尖峰差距通常是
+// 2 個數量級以上（10^4~10^5 對 10^2~10^3），2.0 仍然遠低於真正的鏡面尖峰。
+static constexpr float BALL_SPIKE_JUMP_LOG10_4X4 = 2.0f;
+// RISE/MIN_PEAK 調高是另一次修正：球停在格點邊界附近時，重心估計會在兩個
+// 鄰近離散值間跳動，提高門檻減少邊界雜訊像素被算進重心（見 main.cpp 的
+// BALL_POSITION_ALPHA 說明）。跟上面的 SPIKE_JUMP 是兩個獨立問題的修正。
+static constexpr float BALL_RISE_LOG10_4X4 = 0.4f;
+static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.6f;
 static constexpr int BALL_MIN_ZONES_4X4 = 2;
+
+// 球位置輸出的指數平滑（main.cpp 的 irBall.x/y，套在 BallPositionEstimator
+// 算完之後，不影響估測器本身）。2026-12-02：實測球停在某些位置時，重心估計
+// 不是連續小雜訊，是在兩個格點邊界相鄰的離散值之間來回跳（例如 x 在 -32.3
+// 跟 -28.5 兩群切換，validZones 穩定在 14~16、沒有跟著切換），提高強度門檻
+// 對這種「兩態跳動」沒用，用濾波把它平均掉才對。1.0 = 不濾波（沿用原行為）；
+// 沒偵測到球時濾波器重置，球再出現時不會把消失期間的位移當成瞬間移動。
+// 0.3 時實測另一個位置幾乎每一幀都在兩群間切換（間距僅約 0.6~1mm，遠低於
+// 下面的單幀突波門檻，不會被那層擋到），對這種規律性振盪削弱得不夠——
+// 穩態殘餘擺動幅度 ≈ 原始幅度 * α/(2-α)，0.3 時約剩 17.6%，0.1 時約剩
+// 5.3%，所以調低到 0.1 換取更多削弱，代價是跟著真實移動的反應變慢。
+// 2026-12-02（調回）：0.1 的時間常數約 CONTROL_PERIOD_MS/α=200ms，餵進自動
+// 平衡的 PID 後，球一開始偏離中心 26mm，不到 1 秒就衝到 +34mm 飛出視野，
+// 懷疑延遲本身加重了過衝。真正的噪訊根因（BALL_SPIKE_JUMP_LOG10_4X4）已經
+// 修好，不需要靠重濾波壓噪訊了，調回 0.5（約 40ms 時間常數），兼顧延遲與
+// 殘餘雜訊。
+static constexpr float BALL_POSITION_ALPHA = 0.5f;
+
+// 單幀突波濾除：跟上一次濾波後的位置比，單幀跳超過這個距離 (mm) 就整幀丟
+// 棄（保留上一次濾波值，不進入下面的指數平滑），下一幀若還是跳這麼遠才會
+// 真的被採用（代表球真的移動，不是單幀異常）。跟指數平滑是互補的兩層：
+// 這層專門擋真正的單幀異常（例如實測過一次單幀跳到 32mm、其他都在
+// 22~24mm），指數平滑只能削弱大跳動、沒辦法完全擋掉；這層對延遲幾乎沒有
+// 影響（絕大多數幀沒有觸發，只有真的異常的那一幀被丟棄）。20mm 大於目前
+// 量到的格點邊界兩態跳動（約 3.7mm），不會誤擋正常的雙態雜訊，交給指數平
+// 滑處理；也大於 CONTROL_PERIOD_MS (20ms) 內合理的球移動距離（按目前測過
+// 的繞圈速度換算遠低於這個值）。
+static constexpr float BALL_MAX_JUMP_MM = 20.0f;
 
 // 感測器座標轉平台座標：先翻轉，再逆時針旋轉。
 static constexpr float SENSOR_ROTATION_DEG = 0.0f;
