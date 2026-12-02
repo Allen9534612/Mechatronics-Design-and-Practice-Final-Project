@@ -150,16 +150,37 @@ float modelToServo(int leg, float modelDeg) {
 // 角度允許的範圍大（例如預設高度下 IK 可到 16.3 度，但伺服只到 12 度），超出
 // 時 modelToServo() 會夾限、實際姿態與指令不符。開迴路模式會連續停在極限附近，
 // 所以下指令時先檢查整段軌跡。
+// 使用者輸入/看到的 height 數字跟運動學實際要用的高度方向相反（平台重新
+// 安裝後，實測 h 越大、平台反而越低；翻轉伺服 gain 來修會連帶把傾斜方向
+// 也翻壞，所以改成只在這一層把使用者看到的數字鏡像成運動學真正要的值，
+// 鏡像軸取 PLATFORM_MIN/MAX_HEIGHT_MM 的中點。鏡像是自己的反函數
+// （toInternalHeight(toInternalHeight(x)) == x），所以只要在「要把 h 交給
+// 運動學/ToF 高度濾波之前」轉換一次即可——height 這個全域變數、STAT、GUI、
+// 所有狀態列顯示的都還是使用者看到的數字，完全不用改。
+float toInternalHeight(float userH) {
+    return PLATFORM_MIN_HEIGHT_MM + PLATFORM_MAX_HEIGHT_MM - userH;
+}
+
+// 擺臂水平的交界高度：KINEMATICS_SINGULARITY_HEIGHT_MM 非 0 時用它（實測
+// 覆寫值，見 Config.h），否則用 kinematics.minHeight() 自動算。引數 h 是
+// 運動學要用的真實高度（呼叫端已經轉換過），不是使用者看到的數字。
+float singularityHeight() {
+    return KINEMATICS_SINGULARITY_HEIGHT_MM > 0.0f
+               ? KINEMATICS_SINGULARITY_HEIGHT_MM
+               : (float)kinematics.minHeight();
+}
+
 // 低於擺臂水平的交界高度時要改取負根，解才會連續延伸（見 Config.h 的
-// ALLOW_ARM_BELOW_BASE）。交界高度就是 kinematics.minHeight()。
+// ALLOW_ARM_BELOW_BASE）。
 bool armBelowBaseFor(float h) {
-    return ALLOW_ARM_BELOW_BASE && h < (float)kinematics.minHeight();
+    return ALLOW_ARM_BELOW_BASE && h < singularityHeight();
 }
 
 bool poseWithinServoRange(float thetaDeg, float phiDeg, float h) {
+    float realH = toInternalHeight(h);
     float model[3];
-    if (!kinematics.solveSpherical(thetaDeg, phiDeg, h, model,
-                                   armBelowBaseFor(h)))
+    if (!kinematics.solveSpherical(thetaDeg, phiDeg, realH, model,
+                                   armBelowBaseFor(realH)))
         return false;
     for (int i = 0; i < 3; i++) {
         float a = rawServoAngle(i, model[i]);
@@ -183,7 +204,7 @@ float maxUsableHeight() { return PLATFORM_MAX_HEIGHT_MM; }
 // 開機時檢查設定的高度範圍是否真的做得到，做不到只警告、不阻擋——無法自動
 // 判斷 Config 的機構尺寸是否與實體相符，所以由使用者決定。
 void warnHeightRange() {
-    float crossing = (float)kinematics.minHeight();
+    float crossing = singularityHeight();
     if (PLATFORM_MIN_HEIGHT_MM < crossing && !ALLOW_ARM_BELOW_BASE)
         Serial.printf(
             "警告：高度下限 %.1f mm 低於擺臂水平的交界 %.1f mm，但 "
@@ -278,11 +299,12 @@ void writeServos(const float servoDeg[3]) {
 }
 
 // 平台往 phiDeg 方向那一側下傾 thetaDeg 度，h 為平台中心高度（預設為目前設定
-// 的 height）。無解時維持原姿態並回傳 false。
+// 的 height，使用者看到/輸入的那個數字）。無解時維持原姿態並回傳 false。
 bool applyTilt(float thetaDeg, float phiDeg, float h = height) {
+    float realH = toInternalHeight(h);
     float model[3];
-    if (!kinematics.solveSpherical(thetaDeg, phiDeg, h, model,
-                                   armBelowBaseFor(h)))
+    if (!kinematics.solveSpherical(thetaDeg, phiDeg, realH, model,
+                                   armBelowBaseFor(realH)))
         return false;
 
     float servo[3];
@@ -294,7 +316,7 @@ bool applyTilt(float thetaDeg, float phiDeg, float h = height) {
     // MODE_HOP 的高度每個控制週期都在變，而 h 指令只在設定時呼叫一次，所以放在
     // 這裡——它是所有會改變平台高度的路徑唯一都會經過的地方，離開振盪模式時
     // （l / t / PID）也會自動還原成基準高度。
-    if (USE_IR_SENSOR) irSensor.setHeight(h);
+    if (USE_IR_SENSOR) irSensor.setHeight(realH);
     return true;
 }
 
@@ -853,7 +875,7 @@ void handleCommand(char* line) {
                 mode = MODE_RAW;
                 manualBall.present = false;
                 // 直接角度模式下平台高度無從得知，篩選窗還原成基準高度。
-                if (USE_IR_SENSOR) irSensor.setHeight(height);
+                if (USE_IR_SENSOR) irSensor.setHeight(toInternalHeight(height));
 
                 // 實際角度 = 輸入角度 + 各自 offset。
                 float out[3];
@@ -886,7 +908,7 @@ void handleCommand(char* line) {
                 }
                 mode = MODE_RAW;
                 manualBall.present = false;
-                if (USE_IR_SENSOR) irSensor.setHeight(height);
+                if (USE_IR_SENSOR) irSensor.setHeight(toInternalHeight(height));
                 writeServos(v);
                 Serial.printf(
                     ">> 直接角度 %.1f / %.1f / %.1f（PCA9685 計數 %u / %u / "
@@ -979,16 +1001,17 @@ void handleCommand(char* line) {
                                   minUsableHeight(), maxUsableHeight());
                     break;
                 }
-                float newMax =
-                    min(kinematics.computeMaxTilt(v[0], armBelowBaseFor(v[0])),
-                        MAX_TILT_DEG);
+                float newRealH = toInternalHeight(v[0]);
+                float newMax = min(kinematics.computeMaxTilt(
+                                       newRealH, armBelowBaseFor(newRealH)),
+                                   MAX_TILT_DEG);
                 if (newMax <= 0) {
                     Serial.println(">> 錯誤：這個高度無法保持水平");
                     break;
                 }
                 height = v[0];
                 maxTilt = newMax;
-                if (USE_IR_SENSOR) irSensor.setHeight(height);
+                if (USE_IR_SENSOR) irSensor.setHeight(newRealH);
                 if (mode == MODE_TILT)
                     applyTilt(min(tiltTheta, maxTilt), tiltPhi);
                 Serial.printf(">> 高度 %.1f mm，最大傾角 %.1f 度\n", height,
@@ -1059,16 +1082,18 @@ void setup() {
         Serial.println("PCA9685 未偵測到，伺服輸出停用（仍可讀取感測器資料）");
     }
 
+    float realH = toInternalHeight(height);
     if (USE_IR_SENSOR) {
         irSensor.begin();
-        irSensor.setHeight(height);
+        irSensor.setHeight(realH);
     }
 
-    if (!kinematics.solveSpherical(0, 0, height, levelModel)) {
+    if (!kinematics.solveSpherical(0, 0, realH, levelModel,
+                                   armBelowBaseFor(realH))) {
         Serial.println("逆向運動學在預設高度無解，請檢查機構尺寸");
         while (1) delay(1000);
     }
-    maxTilt = min(kinematics.computeMaxTilt(height, armBelowBaseFor(height)),
+    maxTilt = min(kinematics.computeMaxTilt(realH, armBelowBaseFor(realH)),
                   MAX_TILT_DEG);
     loadServoOrigin();
     warnHeightRange();

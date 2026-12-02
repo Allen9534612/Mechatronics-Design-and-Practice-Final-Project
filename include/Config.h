@@ -118,6 +118,13 @@ struct ServoCal {
 
 // neutral 統一為 90，各馬達的差異以 offset 補償。gain 為 -1：伺服角度增加時
 // 連桿向下，與運動學的模型角方向相反，所以反轉輸出（不影響水平原點）。
+// 2026-12-02（撤回）：曾短暫把 gain 改成 1，想修「平台重新安裝後 h 方向反
+// 了」的問題（實機用 ToF 量中心距離驗證過：gain=-1 時 h 25→100 距離反而從
+// ~111mm 降到 ~65mm）。但 modelToServo() 的 gain 是高度（對稱伸展）跟傾斜
+// （差動伸展）共用同一條公式，翻轉 gain 沒辦法只修高度方向、必然連帶翻轉
+// 傾斜方向——改完後自動平衡時球會被往外推出平台，證實傾斜方向原本是對的，
+// 問題不在這裡。先改回 -1，高度方向的真正原因待查（可能在球位置座標對應
+// 或別處，不是伺服增益）。
 static constexpr ServoCal SERVO_CAL_DEFAULT[3] = {
     {90.0f, -1.0f, 26.0f, SERVO_RANGE_MIN_DEG, SERVO_RANGE_MAX_DEG},
     {90.0f, -1.0f, 22.5f, SERVO_RANGE_MIN_DEG, SERVO_RANGE_MAX_DEG},
@@ -126,11 +133,11 @@ static constexpr ServoCal SERVO_CAL_DEFAULT[3] = {
 
 // 平台機構尺寸，符號對應 PlatformKinematics。MAX_TILT_DEG 會再與運動學
 // 可達的最大傾角取小。
-static constexpr double PLATFORM_TOP_RADIUS_MM = 71.25;  // lp
-static constexpr double PLATFORM_TOP_ARM_MM = 62.0;      // l1
-static constexpr double PLATFORM_BOTTOM_ARM_MM = 45.0;   // l2
-static constexpr double PLATFORM_BASE_RADIUS_MM = 40.0;  // lb
-static constexpr float PLATFORM_DEFAULT_HEIGHT_MM = 82.6f;
+static constexpr double PLATFORM_TOP_RADIUS_MM = 90.014;  // lp
+static constexpr double PLATFORM_TOP_ARM_MM = 62.0;       // l1
+static constexpr double PLATFORM_BOTTOM_ARM_MM = 45.0;    // l2
+static constexpr double PLATFORM_BASE_RADIUS_MM = 40.0;   // lb
+static constexpr float PLATFORM_DEFAULT_HEIGHT_MM = 80.0f;
 static constexpr float MAX_TILT_DEG = 15.0f;
 
 // 平台高度上下限：**這裡是唯一來源**，main.cpp 的 minUsableHeight()/
@@ -153,20 +160,40 @@ static constexpr float MAX_TILT_DEG = 15.0f;
 // 時不會撞到底板或結構件**，可用 d 指令手動轉到對應角度檢查。
 static constexpr bool ALLOW_ARM_BELOW_BASE = true;
 
+// 擺臂水平（模型角 90 度、取負根切分支）的交界高度，main.cpp 的
+// armBelowBaseFor()/warnHeightRange() 用它決定何時切換分支，預設 0 表示用
+// kinematics.minHeight() 自動算（公式：sqrt(l1^2-(lb+l2-lp)^2)）。
+// 2026-12-02（撤回）：平台重新安裝、lp 從 71.25 改成 90.014 後，用 ToF 量
+// 不透明物距離細掃 h=25~55（2mm 一步）發現 h≈43mm 有個對稱波峰，一度以為
+// 那是「要切分支」的交界，改這個常數覆寫成 43 試過——結果在 43 附近反而多
+// 出一個新的凹陷（94→101→108 又彈回去），證實這個波峰跟分支（正根/負根）
+// 無關：用原本的 61.8 當分支切換點時，h=43~90 這整段其實是同一個分支內平滑
+// 單調（只是方向是反的，見 PLATFORM_MIN_HEIGHT_MM 的說明），h≈43 是這個分支
+// 自己內部真實存在的機構死點，不是分支選錯。所以改回 0（自動算），用
+// PLATFORM_MIN_HEIGHT_MM 把死點以下的範圍整個排除，而不是在這裡切分支。
+static constexpr float KINEMATICS_SINGULARITY_HEIGHT_MM = 0.0f;
+
 // 高度下限。ALLOW_ARM_BELOW_BASE 為 false 時不要低於 62（60.5 是模型角 90 度
 // 的交界，留約 2 度餘裕）；設為 true 後可往下放寬。
 //
-// 上限實際上有三層，由低到高（以目前的伺服安全角度與 NVS offset 計算）：
-//   96.9  舊的 40~140 安全角度下的上限（現在放寬到 20~160 已非瓶頸）
-//   101.67  computeMaxTilt() 歸零的高度——可達傾角不足
-//   KINEMATICS_TILT_MARGIN_DEG
-//           的安全餘裕時回傳 0，h 指令會報「這個高度無法保持水平」
-//   102.33  機構硬極限 maxHeight()＝連桿與擺臂完全伸直成一直線
-//           （sqrt((l1+l2)^2 - (lp-lb)^2)），再高運動學無解
-// 下限則受伺服安全角度限制：目前 20~160 對應高度約 20.1 mm（h=20 時伺服角
-// 19.9 度，差 0.1 度會被夾限）。
-static constexpr float PLATFORM_MIN_HEIGHT_MM = 20.0f;
-static constexpr float PLATFORM_MAX_HEIGHT_MM = 100.0f;
+// 2026-12-02：lp 改成 90.014 後，用 ToF 實測發現 h≈43mm 是機構內部真實存在
+// 的死點（不是分支選擇問題，見 KINEMATICS_SINGULARITY_HEIGHT_MM 的說明）：
+// h 從 43 往下，真實高度反而上升；h 從 43 往上到硬極限 ~94.6mm，真實高度
+// 單調下降（方向跟 h 的數字相反，但至少是可預期的單調關係）。下限設在死點
+// 之上一點（43 + 餘裕），把「先上升碰到死點」這段完全排除在允許範圍外，
+// 不要讓 h 同時橫跨兩種行為。上限收到硬極限
+// maxHeight()＝sqrt((l1+l2)^2-(lp-lb)^2)≈94.6mm 以內（留餘裕，原本放寬到
+// 140 只是尚未知道真正極限時的暫定值，computeMaxTilt() 在接近 94.6 時也會
+// 自動歸零擋下，這裡收緊純粹是讓上下限整個落在機構真正可達的範圍內）。
+//
+// main.cpp 的 toInternalHeight() 會把使用者輸入/看到的高度數字，鏡像成運動
+// 學實際要用的高度（鏡像軸是這兩個常數的中點）——因為實測 h 越大、平台反而
+// 越低，翻伺服 gain 去修會連帶把傾斜方向也翻壞（已驗證），所以改成只在這一
+// 層做鏡像，運動學本身與傾斜方向完全不受影響。這兩個常數同時是「使用者輸入
+// 範圍」跟「鏡像軸」，改動時兩者要一起考慮：改下限會讓上限那一側的使用者
+// 數字對應到的真實高度跟著變。
+static constexpr float PLATFORM_MIN_HEIGHT_MM = 46.0f;
+static constexpr float PLATFORM_MAX_HEIGHT_MM = 93.0f;
 static constexpr float HEIGHT_SCAN_STEP_MM = 0.1f;
 
 // 逆向運動學求最大傾角（computeMaxTilt）的二分搜尋範圍、收斂門檻、方向取樣
