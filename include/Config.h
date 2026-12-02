@@ -101,10 +101,10 @@ static constexpr uint8_t SERVO_CHANNEL[3] = {0, 1, 2};
 //                 用於判斷姿態是否可達。必須落在安全角度之內。
 static constexpr float SERVO_HARD_MIN_DEG = 0.0f;
 static constexpr float SERVO_HARD_MAX_DEG = 180.0f;
-static constexpr float SERVO_SAFE_MIN_DEG = 20.0f;
-static constexpr float SERVO_SAFE_MAX_DEG = 160.0f;
-static constexpr float SERVO_RANGE_MIN_DEG = 20.0f;
-static constexpr float SERVO_RANGE_MAX_DEG = 160.0f;
+static constexpr float SERVO_SAFE_MIN_DEG = 10.0f;
+static constexpr float SERVO_SAFE_MAX_DEG = 170.0f;
+static constexpr float SERVO_RANGE_MIN_DEG = 10.0f;
+static constexpr float SERVO_RANGE_MAX_DEG = 170.0f;
 
 // 伺服校正：角度 = neutral + gain * (模型角 - 水平時的模型角) + offset，
 // 再限制在 [minDeg, maxDeg]。gain 為 +1 或 -1（馬達裝反時用 -1）。
@@ -138,7 +138,7 @@ static constexpr double PLATFORM_TOP_ARM_MM = 62.0;       // l1
 static constexpr double PLATFORM_BOTTOM_ARM_MM = 45.0;    // l2
 static constexpr double PLATFORM_BASE_RADIUS_MM = 40.0;   // lb
 static constexpr float PLATFORM_DEFAULT_HEIGHT_MM = 80.0f;
-static constexpr float MAX_TILT_DEG = 15.0f;
+static constexpr float MAX_TILT_DEG = 20.0f;
 
 // 平台高度上下限：**這裡是唯一來源**，main.cpp 的 minUsableHeight()/
 // maxUsableHeight() 直接回傳這兩個值，不再被運動學或伺服掃描覆寫，GUI 也改為
