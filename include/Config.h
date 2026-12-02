@@ -279,7 +279,12 @@ static constexpr uint32_t BOUNCE_MAX_FLIGHT_MS = 1200;
 static constexpr float ORBIT_RADIUS_MM = 20.0f;
 static constexpr float ORBIT_PERIOD_S = 3.0f;
 static constexpr float ORBIT_MIN_PERIOD_S = 2.0f;
-static constexpr float ORBIT_MAX_RADIUS_MM = 40.0f;
+// 40 原本只是保守的起始猜測，沒有機構上的限制（見下方 ORBIT_FEEDBACK_MODE_
+// DEFAULT 之前的說明）。放寬到 150 供實機測試；但感測器視野（TOF_FOV_DEG=
+// 60°，單邊）在預設高度下的半視野半徑約 60~75mm，超過這個距離球會離開視野
+// 偵測不到，跟這裡的上限無關——半徑設太大時球可能繞到一半就偵測不到，不是
+// bug。
+static constexpr float ORBIT_MAX_RADIUS_MM = 150.0f;
 
 // 重力加速度 (mm/s^2)，g = 9.81 m/s^2。供繞圈前饋與彈跳高度估算共用。
 static constexpr float GRAVITY_MM_S2 = 9810.0f;
