@@ -47,7 +47,7 @@ SENSOR_FLIP_X = True
 SENSOR_FLIP_Y = False
 TOF_FOV_DEG = 60.0  # 需與 Config.h 的 TOF_FOV_DEG 一致，用來把目標點 mm 換算回格點。
 HEIGHT_MIN_MM = 20.0  # 後備值；實際見 STAT 的 h_min
-HEIGHT_MAX_MM = 100.0  # 後備值；實際見 STAT 的 h_max
+HEIGHT_MAX_MM = 140.0  # 後備值；實際見 STAT 的 h_max
 SWEEP_MIN_PERIOD_S = 0.5  # 開迴路圓錐掃掠的週期下限
 HOP_MIN_PERIOD_S = 0.2  # 開迴路高度振盪的週期下限
 ORBIT_MIN_PERIOD_S = 2.0  # 閉迴路球繞圈的週期下限
@@ -413,7 +413,7 @@ class DemoLink:
         self.kp, self.ki, self.kd = 0.12, 0.01, 0.06
         self.out_alpha, self.d_alpha, self.int_limit = 0.65, 0.5, 3.0
         self.tx = self.ty = 0.0
-        self.height = 82.6
+        self.height = 92.6
         self.max_tilt = 15.0
         self.theta = self.phi = 0.0
         self.bx, self.by, self.vx, self.vy = 40.0, -25.0, 0.0, 0.0
@@ -1234,10 +1234,11 @@ class App:
         韌體的 orbitStartMs 是在指令被接受那一刻用 millis() 設的，這裡用送出
         當下的 time.time() 近似；指令若被韌體拒絕（超出範圍），畫出來的目標點
         會跟實際行為不符，但模式顯示仍以 STAT 的 mode 為準，不會在非繞圈模式
-        下誤畫。
+        下誤畫。只看半徑/週期（第 2、3 個字），q 後面的修正模式/前饋增益/
+        徑向與切向增益等可選參數不影響這裡畫的圓，忽略即可。
         """
         p = cmd.split()
-        if len(p) == 3 and p[0].lower() == "q":
+        if len(p) >= 3 and p[0].lower() == "q":
             try:
                 radius, period = float(p[1]), float(p[2])
             except ValueError:
