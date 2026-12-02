@@ -192,8 +192,8 @@ static constexpr float KINEMATICS_SINGULARITY_HEIGHT_MM = 0.0f;
 // 層做鏡像，運動學本身與傾斜方向完全不受影響。這兩個常數同時是「使用者輸入
 // 範圍」跟「鏡像軸」，改動時兩者要一起考慮：改下限會讓上限那一側的使用者
 // 數字對應到的真實高度跟著變。
-static constexpr float PLATFORM_MIN_HEIGHT_MM = 46.0f;
-static constexpr float PLATFORM_MAX_HEIGHT_MM = 93.0f;
+static constexpr float PLATFORM_MIN_HEIGHT_MM = 30.0f;
+static constexpr float PLATFORM_MAX_HEIGHT_MM = 100.0f;
 static constexpr float HEIGHT_SCAN_STEP_MM = 0.1f;
 
 // 逆向運動學求最大傾角（computeMaxTilt）的二分搜尋範圍、收斂門檻、方向取樣
