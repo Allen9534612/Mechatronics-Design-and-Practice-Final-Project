@@ -890,3 +890,25 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     截圖確認換行後的文字正常顯示、捲軸正確出現、沒有裁切或亂碼。
     `ruff format`/`ruff check`/`mypy` 通過。測試腳本放在暫存目錄，未納入
     repo。
+- 2026-12-04（接續）：精簡 `main.cpp`/`Config.h` 等主要檔案的註解（使用者
+  要求），只留下重要說明。這些檔案累積了大量逐次修正的歷程敘述（「實測
+  ...」「2026-xx-xx（撤回）...」等），多半已經完整記錄在本檔的開發歷程
+  裡，程式碼內的註解不需要重複一次，只需要留下「現在為什麼是這樣」。
+  - `Config.h` 433→312 行（-28%）：拿掉逐次修正的敘事（哪天改了什麼、
+    調過哪些中間值、為什麼後來撤回），只留最終結論與必要的物理/數值推
+    導（例如受迫二階震盪模式的公式、伺服角度三層範圍的關係、高度鏡像的
+    原因）。常數本身與數值完全沒動——改完後逐行比對 `git diff` 確認只有
+    註解變動（唯一例外是 `BOUNCE_MIN/MAX_FLIGHT_MS` 兩行被移到更合適的
+    位置，數值不變）。
+  - `main.cpp`：精簡了 orbit 全域變數宣告處的設計敘事、球追蹤狀態機裡
+    「鬼球」bug 的修復敘事（原本十幾行的除錯過程，留重點：只有強偵測能
+    重置漏幀倒數，否則靜止雜訊會被無限期重新確認）；順便修正一處已過時
+    的 `q` 指令錯誤訊息（還停留在「模式 0/1/2」沒跟上後來新增的模式 3）。
+  - `BalanceController.h`/`BallPositionEstimator.h` 做了小幅修剪；
+    `lib/*.cpp`（`IRSensorArray`、`PlatformKinematics`、`ServoMotor`）跟
+    `BallPositionEstimator.cpp` 檢查過，本來就夠精簡，沒有大改。
+  - 驗證：`pio run -e esp32` 成功（flash 用量幾乎不變，確認只動註解）；
+    `git diff` 逐檔排除註解行後，`Config.h` 只有那處常數搬移、
+    `main.cpp` 的非註解差異全部對應到既有功能（受迫震盪模式、`q` 說明
+    換行）或這次順便修的過時錯誤訊息、兩個 lib 的 `.h` 無任何非註解差
+    異；`clang-format -i -style=file` 排版過全部改動的檔案。

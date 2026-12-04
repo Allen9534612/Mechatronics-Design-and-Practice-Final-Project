@@ -66,25 +66,17 @@ uint32_t sweepStartMs = 0;
 float orbitRadius = ORBIT_RADIUS_MM;
 float orbitPeriodS = ORBIT_PERIOD_S;
 uint32_t orbitStartMs = 0;
-// 瞬時目標角度從這個相位開始累加，而不是固定從 0 開始；在 orbitSettling
-// 收斂完成的那一刻，取球當下的實際角度填入，讓開始轉動那一刻的相位誤差趨近
-// 於 0。原本固定從 0 開始時，如果球當下角度跟 0 差很多，一開始就會有很大的
-// 相位誤差——前饋是用「瞬時目標角度」算向心方向，相位誤差一旦太大，前饋
-// 方向跟球實際需要的向心方向對不上，反而會把球帶偏，越修越難追回來
-// （2026-12-03 實機診斷：球在 -54°、目標從 0° 開始，之後 7.9 秒／2.6 圈球
-// 自己的淨角度變化只有 -39°，幾乎沒有真的在繞）。
+// 瞬時目標角度從這個相位開始累加，不是固定從 0：收斂完成那一刻取球的實際
+// 角度，讓開始轉動時的相位誤差趨近於 0（相位誤差太大時前饋方向會跟球實際
+// 需要的向心方向對不上，反而把球帶偏）。
 float orbitStartAngle = 0.0f;
-// q 指令下達後，先讓球收斂到角度 0、半徑 orbitRadius 的固定點（跟一般定點
-// 平衡一樣，沒有前饋、沒有旋轉），到位後（或等待逾時）才真正開始轉動——
-// 比單純用球當下角度當起始相位更穩健：如果球一開始離圓心很近，角度量測
-// 雜訊會被放大（誤差 ≈ atan(位置雜訊/距離)），直接拿來當起始相位不可靠；
-// 先收斂到半徑 orbitRadius 處再抓角度，這時角度量測才有意義。
+// q 指令下達後先讓球收斂到角度 0、半徑 orbitRadius 的固定點（跟定點平衡一樣
+// 沒有前饋、不旋轉），到位或逾時才真正開始轉動。球離圓心太近時角度量測噪訊
+// 被放大（≈atan(位置噪訊/距離)），所以不直接拿球當下角度當起始相位。
 bool orbitSettling = false;
 uint32_t orbitSettleStartMs = 0;
-// 目前瞬時目標角度（度），只有 mode==MODE_ORBIT 且不在收斂階段時才會更新，
-// 供 STAT 回報給 heatmap.py 畫熱圖上的目標十字——GUI 自己用「送出 q 指令的
-// 時間」近似推算瞬時角度，沒辦法正確反映韌體的收斂階段（起始時間點、起始
-// 角度都不是 0），改成韌體直接把目前實際用的角度回報出去，GUI 不用猜。
+// 目前瞬時目標角度（度），非收斂階段才更新，供 STAT 回報給 heatmap.py 畫
+// 目標十字（韌體直接算好給 GUI，GUI 不用自己用時間猜）。
 float orbitAngleDeg = 0.0f;
 int orbitFeedbackMode = ORBIT_FEEDBACK_MODE_DEFAULT;
 float orbitFfGain = ORBIT_FF_GAIN;
@@ -312,9 +304,8 @@ float usableHopAmplitude() {
 
 void writeServos(const float servoDeg[3]) {
     for (int i = 0; i < 3; i++) {
-        // ServoMotor::setAngle() 內部會夾到
-        // SERVO_SAFE_*，這裡同樣夾一次再記錄， 否則 lastServo（STAT 與 GUI
-        // 的來源）會顯示實際上沒送出的角度。
+        // ServoMotor::setAngle() 內部會夾到 SERVO_SAFE_*，這裡同樣夾一次再
+        // 記錄，否則 lastServo（STAT 與 GUI 的來源）會顯示沒送出的角度。
         float a =
             constrain(servoDeg[i], SERVO_SAFE_MIN_DEG, SERVO_SAFE_MAX_DEG);
         motors.setAngle(SERVO_CHANNEL[i], a);
@@ -1228,17 +1219,11 @@ void loop() {
                        ballMissStreak < BALL_MISS_TOLERANCE_FRAMES) {
                 // 容忍範圍內：軌跡連續性——候選區塊（bestSize>=1）離上一個
                 // 已知位置夠近時，借它更新位置（見 Config.h 的
-                // BALL_TRACK_CONTINUITY_RADIUS_MM 說明），否則純粹維持原
-                // 位置（coasting）。**關鍵是這裡不會把 ballMissStreak 歸
-                // 零**——只有上面真正過 MIN_ZONES 的強偵測才能重置倒數。
-                // 2026-12-03 實機測試過一版「弱候選也重置倒數」的設計：
-                // 空板的鏡面殘留固定不動，一旦被某一幀誤判通過 MIN_ZONES
-                // （機率雖低但不是 0），之後每一幀都會被連續性重新confirm、
-                // 永遠不會真的過期，連續十幾幀被鎖死成「鬼球」，比沒有這個
-                // 功能更糟。改成弱候選只能在同一個倒數窗口內借用，窗口內
-                // 没有真正的強偵測就會跟原本漏幀容忍一樣過期，鏡面殘留這種
-                // 「永遠停在原地、強度不夠」的候選最多只能撐
-                // BALL_MISS_TOLERANCE_FRAMES 幀。
+                // BALL_TRACK_CONTINUITY_RADIUS_MM 說明），否則維持原位置
+                // （coasting）。這裡刻意不重置 ballMissStreak，只有上面真
+                // 正過 MIN_ZONES 的強偵測才行——否則靜止的鏡面殘留一旦被
+                // 誤判通過 MIN_ZONES 一次，會被連續性無限期重新確認（實機
+                // 測過，鎖死成「鬼球」）。
                 ballMissStreak++;
                 if (est.bestSize >= 1 &&
                     hypotf(est.xMm - ballFx, est.yMm - ballFy) <=
