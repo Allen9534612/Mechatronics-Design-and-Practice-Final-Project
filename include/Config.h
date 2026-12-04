@@ -74,7 +74,7 @@ static constexpr float BALL_POSITION_ALPHA = 0.5f;
 
 // 單幀突波濾除：單幀跳超過這個距離就丟棄整幀（維持上次濾波值），下一幀還是
 // 跳這麼遠才真的採用；跟指數平滑互補，專擋真正的單幀異常。
-static constexpr float BALL_MAX_JUMP_MM = 20.0f;
+static constexpr float BALL_MAX_JUMP_MM = 5.0f;
 
 // 漏幀容忍（coasting）：球在邊緣時估測器偶爾因連通區塊太小而漏判一幀，連續
 // 漏判在這個幀數以內時維持上一個已知位置，不讓 BalanceController 把它當
