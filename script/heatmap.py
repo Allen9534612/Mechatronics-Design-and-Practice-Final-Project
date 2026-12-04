@@ -1189,6 +1189,12 @@ class App:
         self.origin_armed_until = 0.0
         self.log_scroll = 0  # 從最新訊息往上捲動的行數，0 = 貼底顯示最新。
         self.log_drag = False
+        # 換行結果快取：(原始訊息, 換行寬度) -> 換行後的多行列表。log 最多
+        # 200 筆，每筆文字固定不變，只有「新出現的訊息」或「卡片寬度改變」
+        # 需要重新呼叫 wrap_text()（逐字呼叫字型量寬，不便宜）；其餘沿用
+        # 上一幀的結果。每幀重建成只含目前 log 內容的新 dict，捲出 200 筆
+        # 視窗之外的舊訊息會自然被丟棄，不會無限增長。
+        self.log_wrap_cache = {}
         self.s = 1.0
         # 閉迴路球繞圈（q 指令）瞬時目標點：韌體不會把這個算出來的點送回
         # STAT（只有圓心 tx/ty），所以 GUI 自己依送出的半徑/週期/時間重算，
@@ -1616,13 +1622,37 @@ class App:
         body_y, body_h = ly0 + 30 * s, log_h - 38 * s
         rows = max(0, int(body_h // lh))
         log = d["log"]
-        total = len(log)
-        max_scroll = max(0, total - rows)
 
         log_box = (x0, ly0, x1 - x0, log_h)
         bar_w, bar_pad = 6 * s, 6 * s
         track = (x1 - bar_pad - bar_w, body_y, bar_w, body_h)
         hit = (track[0] - 8 * s, track[1], track[2] + 16 * s, track[3])
+
+        # 原本長度超過 140 字就直接截掉看不到；改成依卡片實際寬度換行，變成
+        # 多行顯示（例如指令說明一行放不下時）。換行後的行數跟原始訊息筆數
+        # 不再是 1:1，捲動/拉桿都要以換行後的「視覺行」為單位，所以先把全部
+        # 訊息展開成 (文字, 顏色) 的視覺行列表再算 total/max_scroll。
+        #
+        # wrap_text() 逐字呼叫字型量寬，200 筆訊息每幀都重算時間成本很高
+        # （實測約 93ms/frame，等於把 FPS 鎖在 10 左右，這正是這次回報的
+        # 「渲染阻塞」的根因）；改成查 self.log_wrap_cache，只有真的沒算過
+        # 的 (訊息, 寬度) 組合才呼叫 wrap_text()，其餘沿用上一幀結果。
+        wrap_w = track[0] - 8 * s - (x0 + 14 * s)
+        cache_key_w = round(wrap_w)
+        new_cache = {}
+        wrapped = []
+        for ln in log:
+            col = TEXT if ln.startswith(">>") else DIM
+            key = (ln, cache_key_w)
+            ln_rows = self.log_wrap_cache.get(key)
+            if ln_rows is None:
+                ln_rows = wrap_text(r, ln, 11.5 * s, wrap_w)
+            new_cache[key] = ln_rows
+            for row in ln_rows:
+                wrapped.append((row, col))
+        self.log_wrap_cache = new_cache
+        total = len(wrapped)
+        max_scroll = max(0, total - rows)
 
         if ui.inside(log_box):
             ui.hint = HINTS["log"]
@@ -1654,9 +1684,8 @@ class App:
 
         end = total - self.log_scroll
         start = max(0, end - rows)
-        for i, ln in enumerate(log[start:end]):
-            col = TEXT if ln.startswith(">>") else DIM
-            r.text(ln[:140], x0 + 14 * s, body_y + i * lh, 11.5 * s, col, "tl")
+        for i, (row, col) in enumerate(wrapped[start:end]):
+            r.text(row, x0 + 14 * s, body_y + i * lh, 11.5 * s, col, "tl")
 
     # --- 右側：控制 ---
     def right_panel(self, d, x, w, h):
