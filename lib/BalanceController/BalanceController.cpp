@@ -10,7 +10,8 @@ void BalanceController::reset() {
 
 void BalanceController::update(bool ballPresent, float x, float y,
                                float targetX, float targetY, float dt,
-                               float maxTilt, float& thetaDeg, float& phiDeg) {
+                               bool newSample, float measDt, float maxTilt,
+                               float& thetaDeg, float& phiDeg) {
     dt = constrain(dt, 0.005f, 0.1f);
 
     if (!ballPresent) {
@@ -25,18 +26,25 @@ void BalanceController::update(bool ballPresent, float x, float y,
     float errX = x - targetX;
     float errY = y - targetY;
 
-    // 微分取量測值的變化，避免改目標點時輸出暴衝。
-    if (hasLast) {
-        float rawDX = (x - lastX) / dt;
-        float rawDY = (y - lastY) / dt;
-        dX = dAlpha * rawDX + (1 - dAlpha) * dX;
-        dY = dAlpha * rawDY + (1 - dAlpha) * dY;
-    } else {
-        dX = dY = 0;
+    // 微分取量測值的變化，避免改目標點時輸出暴衝；只在真的拿到新一幀時才重算
+    // （用該幀跟上一幀的真實時間差 measDt），不是每個控制 tick 都算——感測器
+    // 幀率跟控制週期不同步時，沒有新幀的 tick 會讓 x==lastX，若仍用控制週期
+    // 當 dt 會先把微分拉成 0、下一幀又用過短的 dt 把累積位移放大，形成跟兩個
+    // 時脈差頻同步的週期性震盪。newSample 為 false 時維持上次的微分值即可。
+    if (newSample) {
+        if (hasLast) {
+            float mdt = constrain(measDt, 0.005f, 0.1f);
+            float rawDX = (x - lastX) / mdt;
+            float rawDY = (y - lastY) / mdt;
+            dX = dAlpha * rawDX + (1 - dAlpha) * dX;
+            dY = dAlpha * rawDY + (1 - dAlpha) * dY;
+        } else {
+            dX = dY = 0;
+        }
+        lastX = x;
+        lastY = y;
+        hasLast = true;
     }
-    lastX = x;
-    lastY = y;
-    hasLast = true;
 
     // 輸出飽和時停止累積積分，避免 windup。
     bool saturated = sqrt(outX * outX + outY * outY) >= maxTilt;

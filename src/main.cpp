@@ -106,6 +106,10 @@ uint32_t bouncePidMs = 0;
 
 BallReading manualBall = {false, 0.0f, 0.0f};
 BallReading irBall = {false, 0.0f, 0.0f};
+// irBall.x/y 最近一次被「真正一幀新資料」更新的時間（即使該幀因為突波被判定
+// 為待確認、濾波值沒變，仍視為新幀）；供控制迴圈算微分項的真實 dt 用，見
+// BalanceController::update() 的 newSample/measDt。
+uint32_t ballFrameMs = 0;
 bool servoReady = false;  // PCA9685 是否偵測到。
 Preferences prefs;
 float lastDistMm = 0.0f;  // 供 STAT 回報。
@@ -1177,6 +1181,7 @@ void loop() {
                 }
                 irBall.x = ballFx;
                 irBall.y = ballFy;
+                ballFrameMs = tSensor;
             } else {
                 ballFHasLast = false;
                 ballHasPending = false;
@@ -1231,6 +1236,8 @@ void loop() {
 
     static uint32_t lastControl = 0;
     static uint32_t lastStat = 0;
+    static uint32_t lastUsedBallFrameMs = 0;
+    static bool hasUsedBallFrame = false;
     uint32_t now = millis();
 
     if (now - lastControl < CONTROL_PERIOD_MS) return;
@@ -1245,6 +1252,22 @@ void loop() {
 
     BallReading ball;
     bool present = readBallPosition(ball);
+
+    // 感測器幀率（例如 4x4 的 60Hz）跟控制週期（50Hz）不同步，判斷這個控制
+    // tick 讀到的是不是真的新一幀，微分項要用真實幀間隔 measDt，見
+    // BalanceController::update() 的說明。
+    bool newBallSample = false;
+    float measDt = 0.0f;
+    if (present) {
+        if (hasUsedBallFrame && ballFrameMs != lastUsedBallFrameMs) {
+            newBallSample = true;
+            measDt = (ballFrameMs - lastUsedBallFrameMs) / 1000.0f;
+        }
+        lastUsedBallFrameMs = ballFrameMs;
+        hasUsedBallFrame = true;
+    } else {
+        hasUsedBallFrame = false;
+    }
 
     float px = 0, py = 0;
     if (present) sensorToPlatform(ball.x, ball.y, px, py);
@@ -1333,8 +1356,10 @@ void loop() {
             // dt 夾在 0.005~0.1 秒，所以長飛行仍會被低估，但遠勝於用 20ms。
             float pidDt = bouncePidMs ? (now - bouncePidMs) / 1000.0f : dt;
             bouncePidMs = now;
-            pid.update(true, px, py, targetX, targetY, pidDt, bounceTiltCap,
-                       tiltTheta, tiltPhi);
+            // 維持原本行為：bounce 模式自己用 pidDt（真實經過時間，見上方
+            // bouncePidMs 註解）同時當積分與微分的 dt，不走 newBallSample。
+            pid.update(true, px, py, targetX, targetY, pidDt, true, pidDt,
+                       bounceTiltCap, tiltTheta, tiltPhi);
         }
 
         bouncePhaseAcc += dt / bouncePeriodS * (1.0f + bounceRateCorr);
@@ -1447,8 +1472,10 @@ void loop() {
         return;
     }
 
-    // MODE_BALL，或 MODE_ORBIT 的修正模式 0：向量誤差，沿用既有 PID。
-    pid.update(present, px, py, tx, ty, dt, maxTilt, tiltTheta, tiltPhi);
+    // MODE_BALL，或 MODE_ORBIT 的修正模式 0：向量誤差，沿用既有 PID。微分項
+    // 用 newBallSample/measDt（感測器真實幀間隔），積分項仍用控制週期 dt。
+    pid.update(present, px, py, tx, ty, dt, newBallSample, measDt, maxTilt,
+               tiltTheta, tiltPhi);
 
     if (mode == MODE_ORBIT) {
         // PID 輸出已經被夾在 maxTilt，還原成向量疊加前饋後重新夾限。沒球時
