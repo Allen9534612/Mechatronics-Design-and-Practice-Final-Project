@@ -673,6 +673,12 @@ TEXT = (238, 240, 244)
 DIM = (125, 131, 144)
 ACCENT = (86, 156, 255)
 DANGER = (255, 99, 99)
+# 熱圖上的球位置圈與目標點十字另外挑跟藍→白熱圖色階（dist_color() 的
+# stops 本身就包含 ACCENT 跟接近 TEXT 的近白色）差很多色相的顏色，否則球/
+# 目標疊在對應距離的格子上時會跟背景融在一起看不清楚，不跟著整體「中性
+# 灰階＋單一強調色」的原則走。
+BALL_COLOR = (255, 149, 43)  # 暖橙色：跟熱圖的深藍～近白都有明顯對比。
+TARGET_COLOR = (217, 90, 255)  # 紫紅色：跟球的橙色、熱圖的藍色都能區分。
 
 VS_COLOR = """
 #version 330
@@ -1529,7 +1535,7 @@ class App:
             if d["cx"] >= 0:
                 bx = gx0 + (d["cx"] + 0.5) * cell
                 by = gy0 + (d["cy"] + 0.5) * cell
-                r.ring(bx, by, max(cell * 0.17, 7 * s), 3 * s, TEXT)
+                r.ring(bx, by, max(cell * 0.17, 7 * s), 3 * s, BALL_COLOR)
             if stat and int(stat["mode"]) in (0, 5) and stat.get("dist", 0) > 0:
                 tgx, tgy = stat["tx"], stat["ty"]
                 if int(stat["mode"]) == 5 and self.orbit_t0 is not None:
@@ -1542,9 +1548,13 @@ class App:
                     tx_px = gx0 + (g[0] + 0.5) * cell
                     ty_px = gy0 + (g[1] + 0.5) * cell
                     rr = max(cell * 0.14, 6 * s)
-                    r.ring(tx_px, ty_px, rr, 2.2 * s, ACCENT, 0.9)
-                    r.line(tx_px - rr, ty_px, tx_px + rr, ty_px, 1.4 * s, ACCENT, 0.9)
-                    r.line(tx_px, ty_px - rr, tx_px, ty_px + rr, 1.4 * s, ACCENT, 0.9)
+                    r.ring(tx_px, ty_px, rr, 2.2 * s, TARGET_COLOR, 0.9)
+                    r.line(
+                        tx_px - rr, ty_px, tx_px + rr, ty_px, 1.4 * s, TARGET_COLOR, 0.9
+                    )
+                    r.line(
+                        tx_px, ty_px - rr, tx_px, ty_px + rr, 1.4 * s, TARGET_COLOR, 0.9
+                    )
         else:
             r.rrect(gx0, gy0, side, side, 10 * s, CARD)
             r.text("等待資料…", gx0 + side / 2, gy0 + side / 2, 14 * s, DIM, "mc")
