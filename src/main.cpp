@@ -420,9 +420,14 @@ void printHelp() {
         "  v 振幅 週期   開迴路高度振盪（不讀球位置），平台上下動，例：v 5 "
         "0.5");
     Serial.println(
-        "  q 半徑 週期 [模式0/1/2] [前饋增益] [徑向P增益] [切向增益] [徑向D"
-        "增益]   閉迴路球繞圈：前饋向心傾角+修正，模式0=向量誤差 1=半徑誤"
-        "差 2=極座標(半徑+切向相位)，例：q 20 3");
+        "  q 半徑 週期 [模式] [前饋增益] [徑向P增益] [切向增益] [徑向D增"
+        "益]   閉迴路球繞圈，例：q 20 3");
+    Serial.println(
+        "      模式 0=向量誤差+前饋 1=半徑誤差+前饋 2=極座標(半徑+切向相"
+        "位)+前饋");
+    Serial.println(
+        "      模式 3=受迫二階震盪(無前饋，PID 只守固定圓心、旋轉靠疊加"
+        "的開迴路驅動)");
     Serial.println(
         "  a a1 a2 a3   設定三顆伺服角度（會加上各自 offset，a 90 90 90 = "
         "水平）");
@@ -779,10 +784,12 @@ void handleCommand(char* line) {
                 float fbMode;
                 if (n >= 4) {
                     if (!parseNumber(tok[3], fbMode) ||
-                        (fbMode != 0.0f && fbMode != 1.0f && fbMode != 2.0f)) {
+                        (fbMode != 0.0f && fbMode != 1.0f && fbMode != 2.0f &&
+                         fbMode != 3.0f)) {
                         Serial.println(
                             ">> 錯誤：模式只能是 0（向量誤差）、1（半徑誤"
-                            "差）或 2（極座標：半徑+切向相位誤差）");
+                            "差）、2（極座標：半徑+切向相位誤差）或 3（受迫"
+                            "二階震盪）");
                         break;
                     }
                     orbitFeedbackMode = (int)fbMode;
@@ -818,8 +825,8 @@ void handleCommand(char* line) {
                     orbitRadialKd, orbitTangentKp);
             } else
                 Serial.println(
-                    ">> 格式：q 半徑 週期 [修正模式0/1/2] [前饋增益] [徑向P"
-                    "增益] [切向增益] [徑向D增益]");
+                    ">> 格式：q 半徑 週期 [模式] [前饋增益] [徑向P增益] "
+                    "[切向增益] [徑向D增益]");
             break;
 
         case 'j':  // 閉迴路彈跳：垂直正弦 + 水平 PID。
@@ -1437,7 +1444,10 @@ void loop() {
     // 定點回授，不疊加前饋、不旋轉，直到球進入容許誤差或逾時，才真正開始
     // 轉動——見 orbitSettling 宣告處的說明。
     if (mode == MODE_ORBIT && orbitSettling) {
-        float settleTx = targetX + orbitRadius;
+        // 模式 3（受迫震盪）沒有「指令角度」這個概念，驅動相位從 0 開始就
+        // 好，所以收斂目標是圓心本身而不是圓周上的點；其餘模式維持原行為。
+        bool driven = orbitFeedbackMode == 3;
+        float settleTx = targetX + (driven ? 0.0f : orbitRadius);
         float settleTy = targetY;
         bool closeEnough = present && hypotf(px - settleTx, py - settleTy) <=
                                           ORBIT_SETTLE_TOLERANCE_MM;
@@ -1446,13 +1456,63 @@ void loop() {
             orbitSettling = false;
             orbitStartMs = now;
             orbitStartAngle =
-                present ? atan2f(py - targetY, px - targetX) : 0.0f;
+                driven ? 0.0f
+                       : (present ? atan2f(py - targetY, px - targetX) : 0.0f);
         } else {
             pid.update(present, px, py, settleTx, settleTy, dt, newBallSample,
                        measDt, maxTilt, tiltTheta, tiltPhi);
             applyTilt(tiltTheta, tiltPhi);
             return;
         }
+    }
+
+    // MODE_ORBIT 修正模式 3：受迫二階震盪（見 Config.h 的
+    // ORBIT_FEEDBACK_MODE_DEFAULT 之前的說明）。PID 全程只負責把球穩定在
+    // 固定圓心（跟 MODE_BALL 一樣的回授，目標點不動），旋轉由疊加在輸出上
+    // 的開迴路驅動向量 driveDeg·(cos ang, sin ang) 產生，不經過 PID、不是
+    // 在追一個移動的目標。
+    if (mode == MODE_ORBIT && orbitFeedbackMode == 3) {
+        pid.update(present, px, py, targetX, targetY, dt, newBallSample, measDt,
+                   maxTilt, tiltTheta, tiltPhi);
+
+        // 把 pid.kp/kd（度/mm、度/(mm/s)）換算成「傾角(rad) -> 加速度」模型
+        // 裡的弧度制係數，算出閉迴路本身（視為二階系統）的自然頻率/阻尼，
+        // 再反解驅動角度 A，讓穩態振幅剛好等於 orbitRadius——見 Config.h。
+        float omega = TWO_PI / orbitPeriodS;
+        float kpRad = radians(pid.kp);
+        float kdRad = radians(pid.kd);
+        float gEff = ORBIT_FF_GRAVITY_SCALE * GRAVITY_MM_S2;
+        float wn2 = gEff * kpRad;        // 自然頻率平方 ωn^2，(rad/s)^2。
+        float twoZetaWn = gEff * kdRad;  // 2ζωn，1/s。
+        float a = wn2 - omega * omega;
+        float b = twoZetaWn * omega;
+        float denom = sqrtf(a * a + b * b);
+        // 驅動角度夾在 maxTilt：模型跟真實機構（摩擦、間隙）有誤差時，寧可
+        // 半徑不準也不要真的送出超出可達範圍的驅動。
+        float driveDeg =
+            (denom > 1e-9f)
+                ? min((float)degrees(orbitRadius * denom / gEff), maxTilt)
+                : 0.0f;
+
+        float t = (now - orbitStartMs) / 1000.0f;
+        float ang = omega * t;  // 驅動相位，從 0 開始——沒有「追上球」的
+                                // 需求，不需要像模式 0/1/2 那樣對齊球的
+                                // 實際角度。
+        // 球的穩態響應相對驅動落後的相位，給 GUI 畫十字時更接近球實際會在
+        // 的位置（純顯示用，不影響控制）。
+        orbitAngleDeg = degrees(ang - atan2f(b, a));
+
+        float rad = radians(tiltPhi);
+        float sx =
+            tiltTheta * cosf(rad) + (present ? driveDeg * cosf(ang) : 0.0f);
+        float sy =
+            tiltTheta * sinf(rad) + (present ? driveDeg * sinf(ang) : 0.0f);
+        float mag = hypotf(sx, sy);
+        tiltTheta = min(mag, maxTilt);
+        tiltPhi = (mag < 1e-4f) ? 0.0f : degrees(atan2f(sy, sx));
+        if (tiltPhi < 0) tiltPhi += 360.0f;
+        applyTilt(tiltTheta, tiltPhi);
+        return;
     }
 
     // MODE_ORBIT 前饋：把半徑/週期換算成等速圓周運動需要的向心傾角（方向隨
