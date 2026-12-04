@@ -66,6 +66,26 @@ uint32_t sweepStartMs = 0;
 float orbitRadius = ORBIT_RADIUS_MM;
 float orbitPeriodS = ORBIT_PERIOD_S;
 uint32_t orbitStartMs = 0;
+// 瞬時目標角度從這個相位開始累加，而不是固定從 0 開始；在 orbitSettling
+// 收斂完成的那一刻，取球當下的實際角度填入，讓開始轉動那一刻的相位誤差趨近
+// 於 0。原本固定從 0 開始時，如果球當下角度跟 0 差很多，一開始就會有很大的
+// 相位誤差——前饋是用「瞬時目標角度」算向心方向，相位誤差一旦太大，前饋
+// 方向跟球實際需要的向心方向對不上，反而會把球帶偏，越修越難追回來
+// （2026-12-03 實機診斷：球在 -54°、目標從 0° 開始，之後 7.9 秒／2.6 圈球
+// 自己的淨角度變化只有 -39°，幾乎沒有真的在繞）。
+float orbitStartAngle = 0.0f;
+// q 指令下達後，先讓球收斂到角度 0、半徑 orbitRadius 的固定點（跟一般定點
+// 平衡一樣，沒有前饋、沒有旋轉），到位後（或等待逾時）才真正開始轉動——
+// 比單純用球當下角度當起始相位更穩健：如果球一開始離圓心很近，角度量測
+// 雜訊會被放大（誤差 ≈ atan(位置雜訊/距離)），直接拿來當起始相位不可靠；
+// 先收斂到半徑 orbitRadius 處再抓角度，這時角度量測才有意義。
+bool orbitSettling = false;
+uint32_t orbitSettleStartMs = 0;
+// 目前瞬時目標角度（度），只有 mode==MODE_ORBIT 且不在收斂階段時才會更新，
+// 供 STAT 回報給 heatmap.py 畫熱圖上的目標十字——GUI 自己用「送出 q 指令的
+// 時間」近似推算瞬時角度，沒辦法正確反映韌體的收斂階段（起始時間點、起始
+// 角度都不是 0），改成韌體直接把目前實際用的角度回報出去，GUI 不用猜。
+float orbitAngleDeg = 0.0f;
 int orbitFeedbackMode = ORBIT_FEEDBACK_MODE_DEFAULT;
 float orbitFfGain = ORBIT_FF_GAIN;
 float orbitRadialKp = ORBIT_RADIAL_KP_DEFAULT;  // 模式 1/2 的徑向增益，度/mm。
@@ -492,13 +512,13 @@ void printStat(bool present, float px, float py) {
     Serial.printf(
         "STAT,%d,%d,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.1f,"
         "%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,"
-        "%.1f\n",
+        "%.1f,%d,%.1f\n",
         (int)mode, present ? 1 : 0, px, py, tiltTheta, tiltPhi, lastServo[0],
         lastServo[1], lastServo[2], pid.kp, pid.ki, pid.kd, targetX, targetY,
         height, maxTilt, lastDistMm, lastValidZones, pid.integralX(),
         pid.integralY(), pid.outputAlpha, pid.dAlpha, pid.integralLimit,
         minUsableHeight(), maxUsableHeight(), SERVO_SAFE_MIN_DEG,
-        SERVO_SAFE_MAX_DEG);
+        SERVO_SAFE_MAX_DEG, orbitSettling ? 1 : 0, orbitAngleDeg);
 }
 
 // 以空白或逗號切字，回傳字詞數。
@@ -779,15 +799,20 @@ void handleCommand(char* line) {
                 manualBall.present = false;
                 orbitRadius = v[0];
                 orbitPeriodS = v[1];
-                orbitStartMs = millis();
+                // 先收斂到起始點（角度 0、半徑 orbitRadius），到位後才真正
+                // 開始轉——見 orbitSettling 的說明。
+                orbitSettling = true;
+                orbitSettleStartMs = millis();
+                orbitStartAngle = 0.0f;
                 pid.reset();
                 orbitRadialOutX = orbitRadialOutY = 0.0f;
                 orbitDVx = orbitDVy = 0.0f;
                 orbitHasPrevB = false;
                 Serial.printf(
-                    ">> 閉迴路繞圈：圓心 (%.1f, %.1f)，半徑 %.1f mm，每 %.2f "
-                    "秒一圈，修正模式 %d，前饋增益 %.2f，徑向增益 %.4f/%.4f"
-                    "（P/D），切向增益 %.4f（l 回水平、g 可移動圓心）\n",
+                    ">> 閉迴路繞圈：先收斂到起始點，圓心 (%.1f, %.1f)，半徑 "
+                    "%.1f mm，每 %.2f 秒一圈，修正模式 %d，前饋增益 %.2f，"
+                    "徑向增益 %.4f/%.4f（P/D），切向增益 %.4f（l 回水平、g "
+                    "可移動圓心）\n",
                     targetX, targetY, orbitRadius, orbitPeriodS,
                     orbitFeedbackMode, orbitFfGain, orbitRadialKp,
                     orbitRadialKd, orbitTangentKp);
@@ -1408,6 +1433,28 @@ void loop() {
     // 手動模式與 t / l / a 之後都不跑 PID，輸入 r 恢復。
     if (!USE_IR_SENSOR || (mode != MODE_BALL && mode != MODE_ORBIT)) return;
 
+    // MODE_ORBIT 收斂階段：先用固定點（角度 0、半徑 orbitRadius）走一般的
+    // 定點回授，不疊加前饋、不旋轉，直到球進入容許誤差或逾時，才真正開始
+    // 轉動——見 orbitSettling 宣告處的說明。
+    if (mode == MODE_ORBIT && orbitSettling) {
+        float settleTx = targetX + orbitRadius;
+        float settleTy = targetY;
+        bool closeEnough = present && hypotf(px - settleTx, py - settleTy) <=
+                                          ORBIT_SETTLE_TOLERANCE_MM;
+        bool timedOut = (now - orbitSettleStartMs) > ORBIT_SETTLE_TIMEOUT_MS;
+        if (closeEnough || timedOut) {
+            orbitSettling = false;
+            orbitStartMs = now;
+            orbitStartAngle =
+                present ? atan2f(py - targetY, px - targetX) : 0.0f;
+        } else {
+            pid.update(present, px, py, settleTx, settleTy, dt, newBallSample,
+                       measDt, maxTilt, tiltTheta, tiltPhi);
+            applyTilt(tiltTheta, tiltPhi);
+            return;
+        }
+    }
+
     // MODE_ORBIT 前饋：把半徑/週期換算成等速圓周運動需要的向心傾角（方向隨
     // 角度旋轉、大小固定，像前饋版的 w 指令），閉迴路只需修正前饋的殘差，不
     // 必靠持續的位置誤差去撐住非零加速度（純 P 追一個跑動目標點本來就需要
@@ -1417,7 +1464,8 @@ void loop() {
     float ang = 0.0f;  // 瞬時指令角度，模式 2 的相位誤差也要用。
     if (mode == MODE_ORBIT) {
         float t = (now - orbitStartMs) / 1000.0f;
-        ang = TWO_PI * t / orbitPeriodS;
+        ang = orbitStartAngle + TWO_PI * t / orbitPeriodS;
+        orbitAngleDeg = degrees(ang);
         float c = cosf(ang), s = sinf(ang);
         tx += orbitRadius * c;
         ty += orbitRadius * s;

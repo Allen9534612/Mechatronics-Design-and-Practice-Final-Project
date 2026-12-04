@@ -83,6 +83,8 @@ STAT_FIELDS = [
     "h_max",
     "servo_min",
     "servo_max",
+    "orbit_settling",
+    "orbit_angle",
 ]
 # 位置對應韌體的 enum Mode，新模式只能附加在末端。
 MODE_NAMES = [
@@ -1538,9 +1540,18 @@ class App:
                 r.ring(bx, by, max(cell * 0.17, 7 * s), 3 * s, BALL_COLOR)
             if stat and int(stat["mode"]) in (0, 5) and stat.get("dist", 0) > 0:
                 tgx, tgy = stat["tx"], stat["ty"]
-                if int(stat["mode"]) == 5 and self.orbit_t0 is not None:
-                    t = time.time() - self.orbit_t0
-                    ang = 2 * math.pi * t / max(self.orbit_period, 1e-6)
+                if int(stat["mode"]) == 5:
+                    # 韌體直接回報目前用的瞬時角度（STAT 的 orbit_angle），
+                    # 不用自己猜時間——韌體下 q 指令後會先收斂到起始點
+                    # （角度 0）、到位後才真正開始轉，起始時間點跟起始角度
+                    # 都不是「送出指令的那一刻」，用送出時間推算會對不上。
+                    # orbit_settling 為真時還在收斂階段，目標就是角度 0 的
+                    # 那個固定點（跟下面 ang=0 時算出來的位置一致）。
+                    ang = (
+                        0.0
+                        if stat.get("orbit_settling", 0) >= 0.5
+                        else math.radians(stat.get("orbit_angle", 0.0))
+                    )
                     tgx += self.orbit_radius * math.cos(ang)
                     tgy += self.orbit_radius * math.sin(ang)
                 g = platform_mm_to_grid(tgx, tgy, stat["dist"], n)

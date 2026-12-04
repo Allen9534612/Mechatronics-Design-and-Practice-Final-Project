@@ -361,6 +361,13 @@ static constexpr float ORBIT_MIN_PERIOD_S = 2.0f;
 // bug。
 static constexpr float ORBIT_MAX_RADIUS_MM = 150.0f;
 
+// q 指令下達後，先收斂到角度 0、半徑 ORBIT_RADIUS_MM（實際用指令給的半徑）
+// 的固定點，球進入這個容許誤差內才算到位、開始真正轉動；逾時也會強制開始
+// （用當下角度當起始相位），避免球一直偵測不到時永遠卡在收斂階段。皆為
+// 保守起始猜測，需上機驗證。
+static constexpr float ORBIT_SETTLE_TOLERANCE_MM = 5.0f;
+static constexpr uint32_t ORBIT_SETTLE_TIMEOUT_MS = 6000;
+
 // 重力加速度 (mm/s^2)，g = 9.81 m/s^2。供繞圈前饋與彈跳高度估算共用。
 static constexpr float GRAVITY_MM_S2 = 9810.0f;
 
