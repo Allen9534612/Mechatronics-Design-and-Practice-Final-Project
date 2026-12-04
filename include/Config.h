@@ -84,6 +84,19 @@ static constexpr float BALL_RISE_LOG10_4X4 = 0.4f;
 static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.6f;
 static constexpr int BALL_MIN_ZONES_4X4 = 2;
 
+// 次格點內插的軟性權重地板：位置重心除了區塊本身（過門檻、連通）的格子，
+// 也把外圍一圈鄰居納入，權重 = max(0, 強度 - (門檻 - 這個值))——只有
+// 「接近門檻」的鄰居格會貢獻權重，用意是即使區塊只有 1 格過門檻（重心公式
+// 退化成整數座標），鄰居格的次門檻訊號也能把重心內插到真實位置，同時避免
+// 把離門檻很遠的背景雜訊也算進去。刻意用一個跟 RISE 無關、較小的固定值，
+// 不直接用 thr-RISE 當地板：RISE/MIN_PEAK 哪個決定 thr 會影響 thr-RISE
+// 退化成多低（如果 base+RISE 决定 thr，thr-RISE 會变回 base 本身，等於
+// 把大半個背景都算進來），這個邊界 case 還沒驗證過，先用固定值比較保守。
+// 2026-12-03 實測這片板子的 thr 100% 是 MIN_PEAK 決定（base+RISE 從來沒
+// 超過 MIN_PEAK 過），所以目前這個值主要受 MIN_PEAK 影響；是保守起始猜測，
+// 需要上機驗證「鄰居雜訊會不會被誤算進重心」。
+static constexpr float BALL_CENTROID_SOFT_MARGIN_LOG10 = 0.3f;
+
 // 球位置輸出的指數平滑（main.cpp 的 irBall.x/y，套在 BallPositionEstimator
 // 算完之後，不影響估測器本身）。2026-12-02：實測球停在某些位置時，重心估計
 // 不是連續小雜訊，是在兩個格點邊界相鄰的離散值之間來回跳（例如 x 在 -32.3
@@ -111,6 +124,32 @@ static constexpr float BALL_POSITION_ALPHA = 0.5f;
 // 滑處理；也大於 CONTROL_PERIOD_MS (20ms) 內合理的球移動距離（按目前測過
 // 的繞圈速度換算遠低於這個值）。
 static constexpr float BALL_MAX_JUMP_MM = 20.0f;
+
+// 漏幀容忍（coasting）：球在平台邊緣時，估測器常常因為連通區塊只有 1 格、
+// 不滿足 BALL_MIN_ZONES 而偶爾漏判一幀（2026-12-03 實機量測：自動平衡時
+// 約 6~11% 的幀會這樣），但下一幀通常馬上又偵測到。原本漏判的那一幀會讓
+// irBall.present 立刻變 false，BalanceController 把它當「球真的不在」，
+// 重置積分、微分歸零，球重新出現後微分要從 0 重新建立——頻繁的瞬間重置
+// 疑似是「球在邊緣時感覺在跳動」的主因之一。連續漏判在這個幀數以內時，
+// 維持上一個已知位置與 present=true（不是真的偵測到新位置，只是不要立刻
+// 當作球消失）；超過才真的衰減。2026-10-23 實機量測空板鏡面殘留偶爾也會
+// 通過偵測（見 BallPositionEstimator 相關記錄），所以這裡刻意只填補「原本
+// 穩定追蹤、暫時漏一兩幀」的情況，不是放寬偵測門檻，誤判的空板訊號本身
+// 跟「漏判」是兩回事，不會因為這個設定而增加。3 幀約對應 4x4(60Hz) 下
+// 50ms，大約是 CONTROL_PERIOD_MS 的 2.5 倍，數值為保守起始猜測，需上機
+// 驗證。
+static constexpr int BALL_MISS_TOLERANCE_FRAMES = 3;
+
+// 軌跡連續性放寬 MIN_ZONES：2026-12-03 實機量測確認，空板鏡面殘留的強度
+// 跟真球幾乎完全重疊（強度本身分不出來），不能直接放寬 BALL_MIN_ZONES_*
+// 讓 bestSize=1 的候選一律算數，否則空板雜訊會變成常態性誤判。改成只有
+// 「最近穩定追蹤到球、而且這一幀的候選位置離最近一次信任的位置夠近」才
+// 接受 bestSize<MIN_ZONES 的候選（main.cpp 用 BallEstimate::bestSize/
+// gridX/gridY/xMm/yMm 自己判斷，BallPositionEstimator 本身維持無狀態）。
+// 鏡面殘留固定在視野中心附近、不會跟著一個正在被追蹤的球移動，這個半徑
+// 內的候選正常情況下不會是鏡面殘留。暫時沿用 BALL_MAX_JUMP_MM 的量級，
+// 是保守起始猜測，需要上機驗證。
+static constexpr float BALL_TRACK_CONTINUITY_RADIUS_MM = 20.0f;
 
 // 感測器座標轉平台座標：先翻轉，再逆時針旋轉。
 static constexpr float SENSOR_ROTATION_DEG = 0.0f;

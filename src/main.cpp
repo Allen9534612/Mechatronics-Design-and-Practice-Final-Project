@@ -1135,7 +1135,6 @@ void loop() {
                                                   irSensor.current_grid_size,
                                                   valid_zone_count);
 
-            irBall.present = est.valid;
             lastDistMm = est.distMm;
             lastValidZones = valid_zone_count;
             // 兩層濾波，互補：
@@ -1152,8 +1151,12 @@ void loop() {
             static bool ballFHasLast = false;
             static float ballPendingX = 0.0f, ballPendingY = 0.0f;
             static bool ballHasPending = false;
-            if (est.valid) {
-                float rawX = est.xMm, rawY = est.yMm;
+            // 漏幀容忍：見 Config.h 的 BALL_MISS_TOLERANCE_FRAMES 說明。
+            static int ballMissStreak = 0;
+
+            // 套用一個「原始量測位置」到濾波狀態（跳動拒絕＋指數平滑），
+            // est.valid 的強偵測跟下面軌跡連續性的弱候選共用同一套邏輯。
+            auto applyRawBallPosition = [&](float rawX, float rawY) {
                 if (!ballFHasLast) {
                     ballFx = rawX;
                     ballFy = rawY;
@@ -1181,10 +1184,43 @@ void loop() {
                 }
                 irBall.x = ballFx;
                 irBall.y = ballFy;
+            };
+
+            if (est.valid) {
+                // 真正過 MIN_ZONES 的強偵測：漏幀倒數歸零。
+                ballMissStreak = 0;
+                applyRawBallPosition(est.xMm, est.yMm);
                 ballFrameMs = tSensor;
+                irBall.present = true;
+            } else if (ballFHasLast &&
+                       ballMissStreak < BALL_MISS_TOLERANCE_FRAMES) {
+                // 容忍範圍內：軌跡連續性——候選區塊（bestSize>=1）離上一個
+                // 已知位置夠近時，借它更新位置（見 Config.h 的
+                // BALL_TRACK_CONTINUITY_RADIUS_MM 說明），否則純粹維持原
+                // 位置（coasting）。**關鍵是這裡不會把 ballMissStreak 歸
+                // 零**——只有上面真正過 MIN_ZONES 的強偵測才能重置倒數。
+                // 2026-12-03 實機測試過一版「弱候選也重置倒數」的設計：
+                // 空板的鏡面殘留固定不動，一旦被某一幀誤判通過 MIN_ZONES
+                // （機率雖低但不是 0），之後每一幀都會被連續性重新confirm、
+                // 永遠不會真的過期，連續十幾幀被鎖死成「鬼球」，比沒有這個
+                // 功能更糟。改成弱候選只能在同一個倒數窗口內借用，窗口內
+                // 没有真正的強偵測就會跟原本漏幀容忍一樣過期，鏡面殘留這種
+                // 「永遠停在原地、強度不夠」的候選最多只能撐
+                // BALL_MISS_TOLERANCE_FRAMES 幀。
+                ballMissStreak++;
+                if (est.bestSize >= 1 &&
+                    hypotf(est.xMm - ballFx, est.yMm - ballFy) <=
+                        BALL_TRACK_CONTINUITY_RADIUS_MM) {
+                    applyRawBallPosition(est.xMm, est.yMm);
+                    // 不更新 ballFrameMs：這幀不是完整偵測，下個控制 tick
+                    // 的 newBallSample 自然是 false，微分維持上次值。
+                }
+                irBall.present = true;
             } else {
+                ballMissStreak = 0;
                 ballFHasLast = false;
                 ballHasPending = false;
+                irBall.present = false;
             }
 
             // DATA 只是給 GUI 畫熱圖，節流以免阻塞 loop()；估測不受影響。

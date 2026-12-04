@@ -130,30 +130,65 @@ BallEstimate BallPositionEstimator::estimate(
             nextId++;
         }
     }
-    if (bestId < 0 || bestSize < minZones) return out;
+    if (bestId < 0) return out;
+    out.bestSize = bestSize;
 
-    // 5. 以（強度 - 門檻）加權求球中心與平均距離。
-    float sw = 0, gx = 0, gy = 0, dsum = 0, dw = 0;
+    // 5a. 位置：區塊本身加外圍一圈鄰居，用比門檻寬鬆一點的地板做軟性加權
+    //     （見 Config.h 的 BALL_CENTROID_SOFT_MARGIN_LOG10 說明）。即使
+    //     區塊只有 1 格過門檻、重心公式本來會退化成整數座標，鄰居格的
+    //     次門檻訊號也能把重心內插到真實位置；只讓「接近門檻」的鄰居貢獻
+    //     權重，刻意不含整個背景，避免把無關的雜訊拉進來。
+    bool inSoft[MAX_GRID_SIZE][MAX_GRID_SIZE];
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) inSoft[y][x] = label[y][x] == bestId;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            if (label[y][x] != bestId) continue;
+            const int dys[4] = {1, -1, 0, 0};
+            const int dxs[4] = {0, 0, 1, -1};
+            for (int k = 0; k < 4; k++) {
+                int yy = y + dys[k], xx = x + dxs[k];
+                if (yy < 0 || yy >= n || xx < 0 || xx >= n) continue;
+                if (ok[yy][xx]) inSoft[yy][xx] = true;
+            }
+        }
+    }
+    float floorV = thr - BALL_CENTROID_SOFT_MARGIN_LOG10;
+    float sw = 0, gx = 0, gy = 0;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            if (!inSoft[y][x]) continue;
+            float w = s[y][x] - floorV;
+            if (w <= 0) continue;
+            sw += w;
+            gx += x * w;
+            gy += y * w;
+        }
+    }
+    if (sw <= 0) return out;
+    out.gridX = gx / sw;
+    out.gridY = gy / sw;
+
+    // 5b. 距離：只用區塊本身（label==bestId）的格子，跟位置分開算，避免
+    //     鄰居格（可能距離讀數不可靠）混進距離估計。
+    float dsum = 0, dw = 0;
     for (int y = 0; y < n; y++) {
         for (int x = 0; x < n; x++) {
             if (label[y][x] != bestId) continue;
             float w = s[y][x] - thr;
-            sw += w;
-            gx += x * w;
-            gy += y * w;
             if (grid_dist[y][x] > 0) {
                 dsum += grid_dist[y][x] * w;
                 dw += w;
             }
         }
     }
-    if (sw <= 0 || dw <= 0) return out;
-
-    out.gridX = gx / sw;
-    out.gridY = gy / sw;
+    if (dw <= 0) return out;
     out.distMm = dsum / dw;
     out.xMm = gridToMm(out.gridX, n, out.distMm);
     out.yMm = gridToMm(out.gridY, n, out.distMm);
-    out.valid = true;
+    // 候選位置不論 bestSize 多少都已經算好（見上方 BallEstimate 的註解），
+    // 這裡才套用 MIN_ZONES 的嚴格判斷；呼叫端可以自行決定要不要在
+    // valid=false 時也採用這個候選位置（軌跡連續性判斷）。
+    out.valid = bestSize >= minZones;
     return out;
 }
