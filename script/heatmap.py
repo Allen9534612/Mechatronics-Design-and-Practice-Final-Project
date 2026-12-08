@@ -52,6 +52,7 @@ SWEEP_MIN_PERIOD_S = 0.5  # 開迴路圓錐掃掠的週期下限
 HOP_MIN_PERIOD_S = 0.2  # 開迴路高度振盪的週期下限
 ORBIT_MIN_PERIOD_S = 2.0  # 閉迴路球繞圈的週期下限
 ORBIT_MAX_RADIUS_MM = 40.0  # 閉迴路球繞圈的半徑上限
+MOTOR_DELAY_MAX_MS = 500.0  # 需與 Config.h 的 MOTOR_BOUNCE_DELAY_MAX_MS 一致
 MIN_SPAN_MM = 40  # 色階最小跨距，避免畫面接近平坦時對比被放大成雜訊
 
 # 欄位順序需與 src/main.cpp 的 printStat() 一致。
@@ -85,6 +86,9 @@ STAT_FIELDS = [
     "servo_max",
     "orbit_settling",
     "orbit_angle",
+    "bdelay1",
+    "bdelay2",
+    "bdelay3",
 ]
 # 位置對應韌體的 enum Mode，新模式只能附加在末端。
 MODE_NAMES = [
@@ -422,6 +426,7 @@ class DemoLink:
         self.ix = self.iy = 0.0
         self.off_until = 0.0
         self.raw = None  # 直接角度模式下的三顆伺服角度。
+        self.delay = [0.0, 0.0, 0.0]  # v/j 的三顆伺服延遲（ms），見 y 指令。
         self.sweep_theta, self.sweep_period, self.sweep_t0 = 5.0, 2.0, 0.0
         self.orbit_radius, self.orbit_period, self.orbit_t0 = 20.0, 3.0, 0.0
         self.offsets = [0.0, -4.5, -4.0]
@@ -471,6 +476,18 @@ class DemoLink:
                         )
                     else:
                         self.tel.add_log(">> 錯誤：α 需在 (0, 1]，積分上限需 >= 0")
+                elif c == "y" and len(p) == 4:
+                    dly = [float(x) for x in p[1:]]
+                    if all(0 <= x <= MOTOR_DELAY_MAX_MS for x in dly):
+                        self.delay = dly
+                        self.tel.add_log(
+                            f">> 馬達延遲（腳1/2/3）= "
+                            f"{dly[0]:.0f}/{dly[1]:.0f}/{dly[2]:.0f} ms"
+                        )
+                    else:
+                        self.tel.add_log(
+                            f">> 錯誤：延遲需在 0 ~ {MOTOR_DELAY_MAX_MS:.0f} ms 之間"
+                        )
                 elif c == "g" and len(p) == 3:
                     self.tx, self.ty = float(p[1]), float(p[2])
                     self.tel.add_log(f">> 目標點 ({self.tx:.1f}, {self.ty:.1f}) mm")
@@ -566,9 +583,11 @@ class DemoLink:
                 present = (
                     t0 > self.off_until and abs(self.bx) < 70 and abs(self.by) < 70
                 )
+                orbit_angle_deg = 0.0
                 if self.mode in (0, 5):
                     if self.mode == 5:
                         ang = 2 * math.pi * (t0 - self.orbit_t0) / self.orbit_period
+                        orbit_angle_deg = math.degrees(ang) % 360.0
                         tx = self.tx + self.orbit_radius * math.cos(ang)
                         ty = self.ty + self.orbit_radius * math.sin(ang)
                     else:
@@ -653,6 +672,11 @@ class DemoLink:
                                 HEIGHT_MAX_MM,
                                 SERVO_MIN_DEG,
                                 SERVO_MAX_DEG,
+                                0,  # orbit_settling：demo 不模擬收斂階段。
+                                orbit_angle_deg,
+                                self.delay[0],
+                                self.delay[1],
+                                self.delay[2],
                             ],
                         )
                     )
@@ -1150,6 +1174,8 @@ HINTS = {
     "target_step": "目標點與平台高度每次調整的步進（0.1 / 0.5 / 1 / 2 / 5 mm），按一下切換。",
     "origin": "把目前三顆伺服的角度寫入為平台水平的原點（存進 ESP32，斷電保留）。請先把平台調到實際水平；需在「直接角度」模式且 PCA9685 有連線。為避免誤按，3 秒內要再按一次確認。\n指令：o",
     "origin_reset": "還原為 Config.h 的預設原點，並清除 ESP32 已儲存的值。\n指令：o r",
+    "delay": "v（高度振盪）與 j（閉迴路彈跳）送出指令前，讓這顆伺服延遲這麼久才送出，用來補償三顆伺服實際反應速度不同造成的不同步——哪顆動作比較快，就調大它的延遲去等比較慢的那顆。索引為腳 1/2/3（跟 model[]/servoCal[] 用的腳序一致，不是 PCA9685 channel 編號）。滾輪或按住 +/- 可連續調整。\n指令：y 腳1延遲 腳2延遲 腳3延遲",
+    "delay_step": "馬達延遲每次調整的步進（5 / 10 / 25 / 50 ms），按一下切換。",
     "cmd": "直接輸入韌體指令，Enter 送出。例：s 顯示狀態、? 說明、c 1 90 1 0 校正伺服。快捷鍵 /",
     "log": "滑鼠滾輪或拖曳右側拉桿可回看歷史訊息（最多 200 筆），輸入 ? 可印出完整指令說明。",
 }
@@ -1186,6 +1212,7 @@ class App:
         self.pid_step = 0.01
         self.filt_step = 0.05
         self.target_step = 1.0
+        self.delay_step = 10.0
         self.origin_armed_until = 0.0
         self.log_scroll = 0  # 從最新訊息往上捲動的行數，0 = 貼底顯示最新。
         self.log_drag = False
@@ -1236,6 +1263,14 @@ class App:
         self.link.send(
             f"f {v['out_alpha']:.3f} {v['d_alpha']:.3f} {v['int_limit']:.3f}"
         )
+
+    def send_motor_delay(self, stat, **chg):
+        keys = ("bdelay1", "bdelay2", "bdelay3")
+        v = {k: self.val(k, stat) for k in keys}
+        v.update(chg)
+        for k, x in v.items():
+            self.set_ov(k, x)
+        self.link.send(f"y {v['bdelay1']:.0f} {v['bdelay2']:.0f} {v['bdelay3']:.0f}")
 
     def send_target(self, tx, ty):
         self.set_ov("tx", tx)
@@ -1911,7 +1946,6 @@ class App:
                     self.origin_armed_until = 0.0
                     cur = new
             yy += rh + gap
-        half = (iiw - 6 * s) / 2
         if ui.button(
             "step",
             (ix, yy, half, 24 * s),
@@ -1938,6 +1972,40 @@ class App:
             else:
                 self.origin_armed_until = time.time() + 3.0
         y += h4 + 10 * s
+
+        h5 = 34 * s + 3 * (rh + gap) + 28 * s
+        yy = self.card(bx, y, iw, h5, "馬達延遲（v / j）")
+        for i in range(3):
+            key = f"bdelay{i + 1}"
+            v = self.val(key, stat)
+            dl = ui.stepper(
+                f"delay{i}",
+                (ix, yy, iiw, rh),
+                f"腳 {i + 1}  延遲 (ms)",
+                f"{v:.0f}" if ok and v is not None else "—",
+                12.5 * s,
+                HINTS["delay"],
+                enabled=ok,
+            )
+            if dl and ok:
+                new = round(
+                    min(
+                        max((v or 0.0) + dl * self.delay_step, 0.0), MOTOR_DELAY_MAX_MS
+                    ),
+                    0,
+                )
+                self.send_motor_delay(stat, **{key: new})
+            yy += rh + gap
+        if ui.button(
+            "delay_step",
+            (ix, yy, half, 24 * s),
+            f"步進 {self.delay_step:g} ms",
+            12.5 * s,
+            HINTS["delay_step"],
+        ):
+            steps = (5.0, 10.0, 25.0, 50.0)
+            self.delay_step = steps[(steps.index(self.delay_step) + 1) % len(steps)]
+        y += h5 + 10 * s
 
         box = (bx, y, iw, 30 * s)
         if ui.inside(box):

@@ -912,3 +912,64 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     `main.cpp` 的非註解差異全部對應到既有功能（受迫震盪模式、`q` 說明
     換行）或這次順便修的過時錯誤訊息、兩個 lib 的 `.h` 無任何非註解差
     異；`clang-format -i -style=file` 排版過全部改動的檔案。
+- 2026-12-08：`v`（MODE_HOP）與 `j`（MODE_BOUNCE）新增每顆伺服各自的延遲參
+  數，讓三顆伺服因為實際反應速度不同造成的不同步可以用延遲補償對齊。
+  - `Config.h` 新增 `MOTOR_BOUNCE_DELAY_MS[3]`（索引對應 `SERVO_CHANNEL`，
+    單位毫秒，預設 `{0,0,0}` 即維持原行為）與 `MOTOR_BOUNCE_DELAY_MAX_MS`
+    （延遲緩衝區上限，500ms，超過會被夾限）。
+  - `main.cpp` 新增 `ServoDelayLine`（每顆伺服一份時間戳+角度的歷史環狀緩
+    衝區）：`applyTilt()` 新增 `useMotorDelay` 參數（預設 false，只有
+    `MODE_HOP`/`MODE_BOUNCE` 的呼叫傳 true），為 true 時把算出來的伺服角
+    度先寫入緩衝區，再依各腳的 `MOTOR_BOUNCE_DELAY_MS` 取出「`now - 延遲`
+    時間點」最後已知的角度送出；其他模式（`t`/`w`/`q` 等）完全不受影響
+    （`useMotorDelay` 預設 false，行為跟改之前一樣）。歷史不夠長時（剛進
+    入模式或延遲剛調大）回傳最舊的已知值，不會提前跳到還沒延遲完的角度。
+  - 驗證：`pio run -e esp32` 無警告；host 端獨立測試（5 項，逐行複製
+    `ServoDelayLine` 的邏輯，測試腳本放暫存目錄未納入 repo）：延遲 0 時
+    即時跟隨、固定延遲能還原「延遲毫秒前」的角度、歷史不足時停在第一個
+    指令、三腳延遲互相獨立、延遲等於緩衝區上限時不溢位，全數通過；
+    `clang-format -i -style=file` 排版過 `main.cpp`/`Config.h`。**尚未
+    實機驗證**：預設延遲為 0（不影響現有行為），實際要補償多少毫秒需要
+    上機量測三顆伺服的實際反應速度差異後再填入 `MOTOR_BOUNCE_DELAY_MS`。
+- 2026-12-08（接續）：把馬達延遲改成執行中可調（原本只能改 Config.h 重燒
+  錄），並在 heatmap.py 加上對應的控制卡片。
+  - `Config.h` 的 `MOTOR_BOUNCE_DELAY_MS` 改名為 `MOTOR_BOUNCE_DELAY_MS_
+    DEFAULT`（只當開機預設值）；`main.cpp` 新增可變全域
+    `motorBounceDelayMs[3]`（開機用這組預設值初始化，不存 NVS，重開機
+    回到預設），`applyTilt()` 改讀這個變數。新增 `y` 指令：
+    `y 腳1延遲 腳2延遲 腳3延遲`（毫秒，索引為腳序而非 PCA9685 channel，
+    對應使用者先前問過的「channel 0 的馬達變慢該怎麼調」那次釐清），超出
+    `MOTOR_BOUNCE_DELAY_MAX_MS` 會被拒絕；`printStat()`／`STAT_FIELDS`
+    新增 `bdelay1/2/3` 三欄（27→29→32，與 `orbit_settling`/`orbit_angle`
+    銜接）。
+  - `heatmap.py` 右側第二欄新增「馬達延遲（v / j）」卡片（三個 stepper +
+    步進切換按鈕 5/10/25/50ms），用法跟 PID／濾波卡片一致；`DemoLink`
+    同步支援 `y` 指令與 `self.delay` 狀態、`_run()` 的 STAT 組裝補上
+    `orbit_settling`/`orbit_angle`/`bdelay1-3`（原本的 27 個值少於
+    `STAT_FIELDS` 新的 32 個，`zip()` 會截斷、其餘欄位在 demo 模式下讀不
+    到，所以把原本就缺的 `orbit_settling`/`orbit_angle` 一併補上，否則新
+    欄位會對不齊）。
+  - 第一版誤把「如果空間不夠才拿掉」理解成直接拿掉：把「伺服角度與原點」
+    卡片裡三顆伺服角度的 +/- 微調整個移除、只留「寫入原點」／「還原」。
+    使用者看過後指出做反了——實測空間其實夠（`--demo --snapshot` 顯示
+    兩張卡片都放得下，連下方的提示卡都還留著），於是把 `sv0~2` 的
+    stepper 迴圈、`step` 按鈕、`self.servo_step`、`HINTS["sv"]`/
+    `HINTS["step"]` 全部還原，「馬達延遲」卡片維持接在後面，兩張卡片都
+    保留。教訓：使用者說「如果 A 不夠可以拿掉 B」時，先確認 A 真的不夠
+    （例如跑一次 `--demo --snapshot` 量版面），不要預設一定要二選一。
+  - 這次編輯 `script/heatmap.py` 時背景 job 的 harness 擋下了直接編輯（先
+    前改 `main.cpp`/`Config.h` 沒被擋），問過使用者後用本檔已記錄的暫時
+    做法處理：建立 worktree、把當時 main 上未提交的改動複製進去、在
+    worktree 裡完成並驗證、再複製回 main、刪除 worktree。
+  - 驗證：`pio run -e esp32` 無警告；`ruff format`/`ruff check`/`mypy`
+    通過；`--demo --snapshot` 確認卡片版面正常、數值正確顯示；獨立腳本
+    測試（測試腳本放暫存目錄未納入 repo）：`y` 指令的合法/超出範圍/負值
+    三種情況、`STAT_FIELDS` 與組裝的 32 個值對齊、`DemoLink` 跑 1.5 秒
+    （含切換到閉迴路繞圈模式）無例外、送 `y` 指令後 STAT 立即反映新值。
+    **尚未實機驗證**：`y` 指令與 GUI 卡片都還沒在真的 ESP32 上測過。
+- 2026-12-08（接續）：使用者指出前一版把「如果空間不夠才拿掉」誤解成直接
+  拿掉——實測空間其實夠，已把「伺服角度與原點」卡片的三顆角度 +/- 微調、
+  `step` 按鈕、`self.servo_step`、`HINTS["sv"]`/`HINTS["step"]` 全部還原，
+  跟新增的「馬達延遲」卡片一起保留（`--demo --snapshot` 確認兩張卡片都放
+  得下，提示卡也還在）。教訓記在上一則的「2026-12-08（接續）」結尾，這裡
+  不重複。

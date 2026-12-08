@@ -236,6 +236,19 @@ static constexpr float BOUNCE_PHASE_TARGET = 0.125f;
 static constexpr float BOUNCE_PHASE_GAIN = 0.15f;
 static constexpr float BOUNCE_RATE_LIMIT = 0.30f;
 
+// v（MODE_HOP）與 j（MODE_BOUNCE）的三顆伺服各自延遲送出指令的時間（毫秒），
+// 用來補償三顆伺服實際反應速度不同造成的不同步（例如某顆轉得比較快，讓它晚
+// 一點收到指令，三顆的實際動作就能對齊）。索引是「腳索引」（0,1,2 對應腳
+// 1/2/3，跟 model[]/servoCal[] 用的索引一致，是 SERVO_CHANNEL 轉換前的順
+// 序，不是轉換後的 PCA9685 channel 編號）；main.cpp 的 applyTilt() 先用這
+// 個索引延遲，writeServos() 才用 SERVO_CHANNEL[i] 轉成實際 channel 送出。
+// 0 = 不延遲。只有這兩個模式套用，其他模式（t/w/q 等）不受影響。這組只是
+// 開機預設值，執行中可用 y 指令（或 heatmap.py 的「馬達延遲」卡片）即時調整
+// （main.cpp 的 motorBounceDelayMs[]），不會寫回這裡，重開機會回到這組預設。
+static constexpr uint32_t MOTOR_BOUNCE_DELAY_MS_DEFAULT[3] = {0, 0, 0};
+// 延遲緩衝區能覆蓋的最大延遲；超過會被夾限到這個值。
+static constexpr uint32_t MOTOR_BOUNCE_DELAY_MAX_MS = 500;
+
 static constexpr float ORBIT_RADIUS_MM = 20.0f;
 static constexpr float ORBIT_PERIOD_S = 3.0f;
 static constexpr float ORBIT_MIN_PERIOD_S = 2.0f;

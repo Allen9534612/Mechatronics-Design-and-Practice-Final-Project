@@ -58,6 +58,13 @@ float hopAmplitude = HOP_AMPLITUDE_MM;
 float hopPeriodS = HOP_PERIOD_S;
 uint32_t sweepStartMs = 0;
 
+// v（MODE_HOP）、j（MODE_BOUNCE）共用：三顆伺服各自的延遲（毫秒，索引為腳索
+// 引，見 Config.h 的 MOTOR_BOUNCE_DELAY_MS_DEFAULT）。可用 y 指令即時調整，
+// 不會存 NVS，重開機回到 Config.h 的預設值。
+uint32_t motorBounceDelayMs[3] = {MOTOR_BOUNCE_DELAY_MS_DEFAULT[0],
+                                  MOTOR_BOUNCE_DELAY_MS_DEFAULT[1],
+                                  MOTOR_BOUNCE_DELAY_MS_DEFAULT[2]};
+
 // 閉迴路球繞圈（q 指令）的參數與起始時刻；圓心就是 targetX/targetY，可用
 // g 指令隨時移動（即使繞圈中也可以）。orbitFeedbackMode/orbitFfGain 可由 q
 // 指令的第 3、4 個參數覆寫，見 Config.h 的 ORBIT_FEEDBACK_MODE_DEFAULT。
@@ -313,9 +320,45 @@ void writeServos(const float servoDeg[3]) {
     }
 }
 
+// 每顆伺服各自的角度歷史（時間戳 + 角度），供 MOTOR_BOUNCE_DELAY_MS 用來把
+// 「算出來的角度」延遲一段時間才送出，只在 MODE_HOP/MODE_BOUNCE 使用。
+struct ServoDelayLine {
+    static constexpr int CAP =
+        MOTOR_BOUNCE_DELAY_MAX_MS / CONTROL_PERIOD_MS + 2;
+    uint32_t t[CAP] = {0};
+    float a[CAP] = {0};
+    int head = 0;
+    int count = 0;
+
+    void push(uint32_t now, float angle) {
+        t[head] = now;
+        a[head] = angle;
+        head = (head + 1) % CAP;
+        if (count < CAP) count++;
+    }
+
+    // 回傳 now - delayMs 時間點最後已知的角度；歷史還不夠長時回傳最舊的值
+    // （停在第一個指令，不會提前跳到還沒延遲完的角度）。
+    float sample(uint32_t now, uint32_t delayMs) const {
+        int oldest = (head - count + CAP) % CAP;
+        float best = a[oldest];
+        uint32_t target = now - delayMs;
+        for (int i = 0; i < count; i++) {
+            int idx = (oldest + i) % CAP;
+            if ((int32_t)(t[idx] - target) > 0) break;
+            best = a[idx];
+        }
+        return best;
+    }
+};
+ServoDelayLine servoDelay[3];
+
 // 平台往 phiDeg 方向那一側下傾 thetaDeg 度，h 為平台中心高度（預設為目前設定
 // 的 height，使用者看到/輸入的那個數字）。無解時維持原姿態並回傳 false。
-bool applyTilt(float thetaDeg, float phiDeg, float h = height) {
+// useMotorDelay 為 true 時（只有 MODE_HOP/MODE_BOUNCE 會傳 true）套用
+// MOTOR_BOUNCE_DELAY_MS，讓三顆伺服各自延遲送出以補償反應速度差異。
+bool applyTilt(float thetaDeg, float phiDeg, float h = height,
+               bool useMotorDelay = false) {
     float realH = toInternalHeight(h);
     float model[3];
     if (!kinematics.solveSpherical(thetaDeg, phiDeg, realH, model,
@@ -325,7 +368,18 @@ bool applyTilt(float thetaDeg, float phiDeg, float h = height) {
     float servo[3];
     for (int i = 0; i < 3; i++) servo[i] = modelToServo(i, model[i]);
 
-    writeServos(servo);
+    if (useMotorDelay) {
+        uint32_t now = millis();
+        float delayed[3];
+        for (int i = 0; i < 3; i++) {
+            servoDelay[i].push(now, servo[i]);
+            uint32_t d = min(motorBounceDelayMs[i], MOTOR_BOUNCE_DELAY_MAX_MS);
+            delayed[i] = servoDelay[i].sample(now, d);
+        }
+        writeServos(delayed);
+    } else {
+        writeServos(servo);
+    }
 
     // ToF 的距離篩選窗要跟著平台實際高度走（見 IRSensorArray::setHeight()）。
     // MODE_HOP 的高度每個控制週期都在變，而 h 指令只在設定時呼叫一次，所以放在
@@ -438,6 +492,9 @@ void printHelp() {
     Serial.println("  4 / 8        切換感測器解析度");
     Serial.println(
         "  m 毫秒        DATA 熱圖的最小輸出間隔（0=每幀），例：m 50");
+    Serial.println(
+        "  y 腳1 腳2 腳3   v/j 的三顆伺服延遲（毫秒，索引為腳序非 "
+        "channel），例：y 0 100 100");
     Serial.println("  s            顯示目前狀態");
     Serial.println("  ?            顯示這份說明");
     Serial.println("==========================================");
@@ -508,13 +565,14 @@ void printStat(bool present, float px, float py) {
     Serial.printf(
         "STAT,%d,%d,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.1f,"
         "%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,"
-        "%.1f,%d,%.1f\n",
+        "%.1f,%d,%.1f,%u,%u,%u\n",
         (int)mode, present ? 1 : 0, px, py, tiltTheta, tiltPhi, lastServo[0],
         lastServo[1], lastServo[2], pid.kp, pid.ki, pid.kd, targetX, targetY,
         height, maxTilt, lastDistMm, lastValidZones, pid.integralX(),
         pid.integralY(), pid.outputAlpha, pid.dAlpha, pid.integralLimit,
         minUsableHeight(), maxUsableHeight(), SERVO_SAFE_MIN_DEG,
-        SERVO_SAFE_MAX_DEG, orbitSettling ? 1 : 0, orbitAngleDeg);
+        SERVO_SAFE_MAX_DEG, orbitSettling ? 1 : 0, orbitAngleDeg,
+        motorBounceDelayMs[0], motorBounceDelayMs[1], motorBounceDelayMs[2]);
 }
 
 // 以空白或逗號切字，回傳字詞數。
@@ -1021,6 +1079,31 @@ void handleCommand(char* line) {
                 Serial.println(">> 格式：f 輸出α D的α 積分上限");
             break;
 
+        case 'y':  // v/j 用的三顆伺服延遲（毫秒），索引為腳 1/2/3（非
+                   // channel）。
+            if (parseNumbers(tok, n, 1, 3, v)) {
+                bool bad = false;
+                for (int i = 0; i < 3; i++)
+                    if (v[i] < 0 || v[i] > MOTOR_BOUNCE_DELAY_MAX_MS)
+                        bad = true;
+                if (bad) {
+                    Serial.printf(">> 錯誤：延遲需在 0 ~ %u ms 之間\n",
+                                  MOTOR_BOUNCE_DELAY_MAX_MS);
+                    break;
+                }
+                for (int i = 0; i < 3; i++)
+                    motorBounceDelayMs[i] = (uint32_t)v[i];
+                Serial.printf(">> 馬達延遲（腳1/2/3）= %u/%u/%u ms\n",
+                              motorBounceDelayMs[0], motorBounceDelayMs[1],
+                              motorBounceDelayMs[2]);
+            } else
+                Serial.printf(
+                    ">> 延遲（腳1/2/3）= %u/%u/%u ms。格式：y 腳1延遲 腳2延遲 "
+                    "腳3延遲\n",
+                    motorBounceDelayMs[0], motorBounceDelayMs[1],
+                    motorBounceDelayMs[2]);
+            break;
+
         case 'h':
             if (parseNumbers(tok, n, 1, 1, v)) {
                 if (v[0] < minUsableHeight() || v[0] > maxUsableHeight()) {
@@ -1343,7 +1426,7 @@ void loop() {
         float t = (now - sweepStartMs) / 1000.0f;
         // height 維持為基準高度，STAT 的高度欄位語意不變（GUI 的加減基準）。
         float h = height + hopAmplitude * sinf(TWO_PI * t / hopPeriodS);
-        applyTilt(0.0f, 0.0f, h);
+        applyTilt(0.0f, 0.0f, h, true);
         return;
     }
 
@@ -1418,7 +1501,7 @@ void loop() {
         bouncePhaseAcc += dt / bouncePeriodS * (1.0f + bounceRateCorr);
         bouncePhaseAcc -= floorf(bouncePhaseAcc);
         float h = height + bounceAmp * sinf(TWO_PI * bouncePhaseAcc);
-        applyTilt(tiltTheta, tiltPhi, h);
+        applyTilt(tiltTheta, tiltPhi, h, true);
         return;
     }
 
