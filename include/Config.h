@@ -228,6 +228,21 @@ static constexpr uint32_t BOUNCE_MAX_FLIGHT_MS = 1200;
 // 維持在目標點；恢復時從相位 0 重新鎖相（原因同 HOP_REST_S）。
 static constexpr float BOUNCE_REST_S = 0.0f;
 
+// 球位置估測的距離窗（只在 j 模式套用，其他模式不受影響）：球彈起時與感測器
+// 的距離持續變化，只保留落在這個區間內的區域再去找球，避免板面反光、機構
+// 邊角等固定距離的雜訊被誤判成球。這跟 IRSensorArray::setHeight() 隨平台
+// 高度平移的 TOF_FILTER_MIN/MAX_DISTANCE（感測器硬體層級的區域有效性）是
+// 兩層獨立機制，這裡是絕對距離、不隨平台高度調整。下面這組是起始猜測，需要
+// 上機依實際安裝高度與彈跳幅度調整。
+static constexpr float BOUNCE_BALL_DIST_MIN_MM = 50.0f;
+static constexpr float BOUNCE_BALL_DIST_MAX_MM = 300.0f;
+
+// 距離變遠時訊號強度會變低，彈跳模式可用這組獨立門檻（而非
+// BALL_MIN_PEAK_LOG10_4X4/8X8）取代一般模式的強度下限；預設先等於一般門檻，
+// 若彈跳到遠端偵測不到球，可以調低這兩個值。
+static constexpr float BOUNCE_BALL_MIN_PEAK_LOG10_4X4 = 2.0f;
+static constexpr float BOUNCE_BALL_MIN_PEAK_LOG10_8X8 = BALL_MIN_PEAK_LOG10_8X8;
+
 // 主動鎖相：相位定義 h = height + A*sin(2*pi*phi)，速度正比 cos(2*pi*phi)。
 // 穩定需要「上行且減速中」= phi 落在 0~0.25，球早到會讓平台速度更大、彈更
 // 高、下次更晚到，形成自我修正；0.125 是上行中段、已開始減速。GAIN 設 0 則

@@ -973,3 +973,34 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   跟新增的「馬達延遲」卡片一起保留（`--demo --snapshot` 確認兩張卡片都放
   得下，提示卡也還在）。教訓記在上一則的「2026-12-08（接續）」結尾，這裡
   不重複。
+- 2026-12-08（接續）：`j`（MODE_BOUNCE）只用一段距離區間的資訊來估測球位
+  置，並提供一組獨立的強度門檻（距離變遠訊號會變弱）。
+  - `Config.h` 新增 `BOUNCE_BALL_DIST_MIN/MAX_MM`（預設 100~200mm，起始猜
+    測，需上機依安裝高度調整）與 `BOUNCE_BALL_MIN_PEAK_LOG10_4X4/8X8`
+    （預設先等於一般的 `BALL_MIN_PEAK_LOG10_4X4/8X8`，偵測不到遠端的球時
+    可調低）。
+  - `BallPositionEstimator::estimate()` 新增 `overrideMinPeak`/
+    `minPeakOverride` 參數（預設 false/0，其他呼叫端完全不受影響），為
+    true 時取代依解析度選的一般門檻。
+  - **走過一次錯誤設計，記錄下來避免重蹈覆轍**：原本想在丟進
+    `estimate()` 之前，把距離窗外的格子 `grid_strength` 直接歸零（當成
+    無效區域）。Host 端測試（直接編譯真正的 `BallPositionEstimator.cpp`
+    驗證，不是只測代數）抓到這樣會壞：`estimate()` 內部的背景門檻是
+    「背景最低 1/8 百分位 + rise」，若窗外剛好把所有背景都清空、只剩球
+    本身，背景百分位會從球自己的訊號裡取樣，導致門檻跟著球的峰值一樣
+    高，反而把球自己也擋掉（對應測試腳本的案例 3）。改成**事後過濾**：
+    正常呼叫 `estimate()`（背景統計不受影響），只在算完之後，用
+    `est.distMm`（候選位置的加權平均距離）判斷是否落在
+    `BOUNCE_BALL_DIST_MIN/MAX_MM` 內，不在範圍內就把 `est.bestSize` 與
+    `est.valid` 都清零——這樣下游的軌跡連續性（弱候選）判斷也不會誤用。
+    只在 `MODE_BOUNCE` 套用，其他模式完全不受影響。
+  - `main.cpp` 在呼叫 `estimator.estimate()` 時傳入 bounce 模式的
+    `overrideMinPeak`/`minPeakOverride`；呼叫後加上面說的事後距離過濾。
+  - 驗證（host 端，直接編譯真正的 `BallPositionEstimator.cpp`/`Config.h`，
+    用假的 `Arduino.h` stub，測試腳本放暫存目錄未納入 repo）：5 項，含
+    上面提到的「先遮罩會壞」對照案例、非 bounce 模式不受影響、窗內候選
+    維持有效、窗外候選（即使一般偵測邏輯判定有效）被事後擋下、窗外的弱
+    候選 `bestSize` 也被清零、`minPeak` 覆寫本身獨立驗證（一般門檻擋下
+    但覆寫後放行）；`pio run -e esp32` 無警告；`clang-format -i
+    -style=file` 排版過四個檔案。**尚未實機驗證**：100~200mm 的距離窗與
+    門檻覆寫預設值都只是起始猜測，需要上機依實際安裝高度與彈跳幅度調整。

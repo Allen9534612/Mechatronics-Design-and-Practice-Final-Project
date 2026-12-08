@@ -31,19 +31,22 @@ float BallPositionEstimator::gridToMm(float gridCoord, int current_grid_size,
 BallEstimate BallPositionEstimator::estimate(
     const float grid_strength[MAX_GRID_SIZE][MAX_GRID_SIZE],
     const float grid_dist[MAX_GRID_SIZE][MAX_GRID_SIZE], int current_grid_size,
-    int valid_zone_count) const {
+    int valid_zone_count, bool overrideMinPeak, float minPeakOverride) const {
     BallEstimate out;
     const int n = current_grid_size;
     if (n < 1 || n > MAX_GRID_SIZE) return out;
     if (valid_zone_count < (n == 8 ? 8 : 6)) return out;
 
-    // 8x8 與 4x4 各用自己的一組參數（見 Config.h）。
+    // 8x8 與 4x4 各用自己的一組參數（見 Config.h）；minPeak 可被呼叫端覆寫
+    // （j 模式用 BOUNCE_BALL_MIN_PEAK_LOG10_4X4/8X8，因為球距離變遠訊號會
+    // 變弱，需要跟一般模式不同的下限）。
     const bool hi = n == 8;
     const float spikeJump =
         hi ? BALL_SPIKE_JUMP_LOG10_8X8 : BALL_SPIKE_JUMP_LOG10_4X4;
     const float rise = hi ? BALL_RISE_LOG10_8X8 : BALL_RISE_LOG10_4X4;
-    const float minPeak =
-        hi ? BALL_MIN_PEAK_LOG10_8X8 : BALL_MIN_PEAK_LOG10_4X4;
+    const float minPeak = overrideMinPeak ? minPeakOverride
+                                          : (hi ? BALL_MIN_PEAK_LOG10_8X8
+                                                : BALL_MIN_PEAK_LOG10_4X4);
     const int minZones = hi ? BALL_MIN_ZONES_8X8 : BALL_MIN_ZONES_4X4;
 
     // 1. 取 log10 強度。透明壓克力板的鏡面反射會讓正對感測器的那一格特別強，

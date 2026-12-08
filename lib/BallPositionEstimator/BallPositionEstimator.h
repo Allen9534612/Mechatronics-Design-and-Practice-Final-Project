@@ -21,10 +21,13 @@ struct BallEstimate {
 class BallPositionEstimator {
 public:
     // grid_strength 與 grid_dist 為各區域的訊號強度與距離 (mm)，無效區域為 0。
+    // overrideMinPeak 為 true 時用 minPeakOverride 取代一般模式依解析度選
+    // 的 BALL_MIN_PEAK_LOG10_4X4/8X8（見 j 模式的 BOUNCE_BALL_MIN_PEAK_*）。
     BallEstimate estimate(
         const float grid_strength[MAX_GRID_SIZE][MAX_GRID_SIZE],
         const float grid_dist[MAX_GRID_SIZE][MAX_GRID_SIZE],
-        int current_grid_size, int valid_zone_count) const;
+        int current_grid_size, int valid_zone_count,
+        bool overrideMinPeak = false, float minPeakOverride = 0.0f) const;
 
     // 格點座標轉成距離 distMm 處、以視野中心為原點的水平位置 (mm)。
     static float gridToMm(float gridCoord, int current_grid_size, float distMm);

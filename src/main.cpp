@@ -1237,9 +1237,32 @@ void loop() {
             if (sensorAvgMs == 0.0f) sensorAvgMs = (float)sensorMs;
             sensorAvgMs += 0.05f * (sensorMs - sensorAvgMs);
             if (sensorMs > sensorMaxMs) sensorMaxMs = sensorMs;
-            BallEstimate est = estimator.estimate(grid_strength, grid_dist,
-                                                  irSensor.current_grid_size,
-                                                  valid_zone_count);
+
+            // j 模式：距離變遠訊號會變弱，換成專用的 BOUNCE_BALL_MIN_PEAK_*
+            // 門檻（只在 MODE_BOUNCE 套用，其他模式完全不受影響）。
+            bool bounceMode = mode == MODE_BOUNCE;
+            float bounceMinPeak = irSensor.current_grid_size == 8
+                                      ? BOUNCE_BALL_MIN_PEAK_LOG10_8X8
+                                      : BOUNCE_BALL_MIN_PEAK_LOG10_4X4;
+            BallEstimate est = estimator.estimate(
+                grid_strength, grid_dist, irSensor.current_grid_size,
+                valid_zone_count, bounceMode, bounceMinPeak);
+
+            // j 模式：球彈起時距離持續變化，只信任候選位置的加權平均距離落
+            // 在 BOUNCE_BALL_DIST_MIN/MAX_MM 區間內的偵測（板面反光等固定
+            // 距離的雜訊即使強度夠高也會被排除）。刻意放在 estimate() 算完
+            // 之後才用 est.distMm 判斷，而不是事先把窗外的格子的強度歸零
+            // 再丟進去——事先歸零等於連背景也一起清空，會破壞 estimate()
+            // 內部「背景百分位 + rise」的自適應門檻（窗內若剛好只剩球本
+            // 身、沒有背景可比較，門檻會跟著峰值一樣高，反而把球自己也擋
+            // 掉；host 端測試已實際驗證過這個失敗模式）。bestSize 一併清
+            // 零，讓下面的軌跡連續性（弱候選）判斷也不會誤用窗外的候選。
+            if (bounceMode && est.bestSize > 0 &&
+                (est.distMm < BOUNCE_BALL_DIST_MIN_MM ||
+                 est.distMm > BOUNCE_BALL_DIST_MAX_MM)) {
+                est.bestSize = 0;
+                est.valid = false;
+            }
 
             lastDistMm = est.distMm;
             lastValidZones = valid_zone_count;
