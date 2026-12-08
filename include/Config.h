@@ -59,7 +59,7 @@ static constexpr float BALL_MIN_PEAK_LOG10_8X8 = 2.9f;
 static constexpr int BALL_MIN_ZONES_8X8 = 3;
 static constexpr float BALL_SPIKE_JUMP_LOG10_4X4 = 2.0f;
 static constexpr float BALL_RISE_LOG10_4X4 = 0.4f;
-static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.6f;
+static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.9f;
 static constexpr int BALL_MIN_ZONES_4X4 = 2;
 
 // 次格點內插的軟性權重地板：重心除了區塊本身，也把外圍一圈鄰居（強度 >
@@ -100,7 +100,7 @@ static constexpr uint16_t SERVO_MAX_US = 2500;
 
 // 腳 1/2/3 在 PCA9685 的 channel。俯視逆時針排列：腳 2 在 +X 軸，腳 1 在
 // 120 度，腳 3 在 240 度。
-static constexpr uint8_t SERVO_CHANNEL[3] = {0, 1, 2};
+static constexpr uint8_t SERVO_CHANNEL[3] = {1, 2, 3};
 
 // 伺服角度設定，三層由寬到窄：
 //   SERVO_HARD_*  伺服物理極限，只用於脈寬換算刻度，不是可用範圍。
@@ -190,6 +190,9 @@ static constexpr float SWEEP_MIN_PERIOD_S = 0.5f;
 static constexpr float HOP_AMPLITUDE_MM = 5.0f;
 static constexpr float HOP_PERIOD_S = 0.5f;
 static constexpr float HOP_MIN_PERIOD_S = 0.2f;
+// 每個振盪週期結束後停在基準高度的休息時間（秒），0 = 不休息、連續振盪（舊行
+// 為）。長時間連續振盪會讓伺服一直來回作功而發熱，插入休息讓馬達降溫。
+static constexpr float HOP_REST_S = 0.0f;
 
 // 下 w / v 指令時檢查「整段軌跡是否都在伺服角度範圍內」的取樣間隔，以及被拒絕
 // 時回報「目前可用到多少」所用的掃描步進與上限（見 main.cpp 的
@@ -220,6 +223,10 @@ static constexpr float BOUNCE_AMP_GAIN = 0.05f;
 // 球離開偵測超過這個時間才算一次飛行（濾掉單幀掉幀）。
 static constexpr uint32_t BOUNCE_MIN_FLIGHT_MS = 40;
 static constexpr uint32_t BOUNCE_MAX_FLIGHT_MS = 1200;
+// 每個彈跳週期（相位走完一圈）結束後停在基準高度的休息時間（秒），0 = 不休
+// 息、連續彈跳（舊行為）。休息期間平台維持水平高度，水平 PID 仍照常運作把球
+// 維持在目標點；恢復時從相位 0 重新鎖相（原因同 HOP_REST_S）。
+static constexpr float BOUNCE_REST_S = 0.0f;
 
 // 主動鎖相：相位定義 h = height + A*sin(2*pi*phi)，速度正比 cos(2*pi*phi)。
 // 穩定需要「上行且減速中」= phi 落在 0~0.25，球早到會讓平台速度更大、彈更
