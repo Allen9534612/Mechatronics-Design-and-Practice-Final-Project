@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from . import calibration, color, viz
+from . import calibration, color, depth_calibration, viz
 from .tracker import BallTracker, Detection
 
 
@@ -50,7 +50,9 @@ class CameraWorker:
         height: int = 720,
         fps: int = 30,
         color_profile_path: str = color.DEFAULT_PATH,
+        calibration_method: str = "points",
         calibration_path: str = calibration.DEFAULT_PATH,
+        depth_calibration_path: str = depth_calibration.DEFAULT_PATH,
         show_preview: bool = True,
         trail_seconds: float = 2.0,
         min_area: float = 50.0,
@@ -93,7 +95,17 @@ class CameraWorker:
             exposure,
             disable_auto_wb,
         )
-        self.calib = calibration.Calibration.try_load(calibration_path)
+        # calibration_method 決定載入哪一種校正（見 __main__.py 的
+        # --calibration-method）："points" 是多點透視校正，"depth" 是靠球的
+        # 視覺直徑換算深度（只需 1 個參考點，見 depth_calibration.py 的說
+        # 明），兩者都實作同一個 calibrated/to_platform_mm(det) 介面。
+        self.calibration_method = calibration_method
+        if calibration_method == "depth":
+            self.calib: calibration.Calibration | depth_calibration.DepthCalibration = (
+                depth_calibration.DepthCalibration.try_load(depth_calibration_path)
+            )
+        else:
+            self.calib = calibration.Calibration.try_load(calibration_path)
         self.trail = viz.Trail(trail_seconds)
 
         self._lock = threading.Lock()
@@ -164,7 +176,7 @@ class CameraWorker:
             calibrated = self.calib.calibrated
             x_mm = y_mm = 0.0
             if det.present and calibrated:
-                x_mm, y_mm = self.calib.to_platform_mm(det.px, det.py)
+                x_mm, y_mm = self.calib.to_platform_mm(det)
 
             with self._lock:
                 self._state = CameraState(

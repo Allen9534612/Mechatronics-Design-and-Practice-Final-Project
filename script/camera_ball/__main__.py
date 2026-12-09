@@ -20,8 +20,10 @@ import time
 import cv2
 import numpy as np
 
-from . import calibration, color, serial_link, viz
+from . import calibration, color, depth_calibration, serial_link, viz
 from .tracker import BallTracker, Detection, list_devices
+
+CalibrationLike = calibration.Calibration | depth_calibration.DepthCalibration
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,12 +112,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="送給韌體的最高頻率 Hz，0=不限制（每幀都送）",
     )
     p.add_argument(
-        "--calibrate", action="store_true", help="先執行互動式位置校正，再開始追蹤"
+        "--calibrate",
+        action="store_true",
+        help="先執行互動式位置校正，再開始追蹤（用 --calibration-method 選校正方式）",
+    )
+    p.add_argument(
+        "--calibration-method",
+        choices=["points", "depth"],
+        default="points",
+        help="位置校正方式：points=多點透視校正（預設，4~8 點，精確但每點都"
+        "要在平台上量準 x/y 座標）；depth=靠球的視覺大小換算深度（只需 1 "
+        "點，但要垂直架在平台正上方、精確度較差，見 depth_calibration.py 的"
+        "說明）",
     )
     p.add_argument(
         "--calibration",
         default=calibration.DEFAULT_PATH,
-        help="位置校正檔路徑（預設跟套件放在一起）",
+        help="多點校正檔路徑（--calibration-method points，預設跟套件放在一起）",
+    )
+    p.add_argument(
+        "--depth-calibration",
+        default=depth_calibration.DEFAULT_PATH,
+        help="深度校正檔路徑（--calibration-method depth，預設跟套件放在一起）",
+    )
+    p.add_argument(
+        "--ball-diameter-mm",
+        type=float,
+        default=40.0,
+        help="球的真實直徑 mm（--calibration-method depth 用，預設 40mm 標準"
+        "乒乓球，實際商品可能有 ±1mm 誤差，誤差會線性反映到換算出的距離）",
+    )
+    p.add_argument(
+        "--depth-rotation-deg",
+        type=float,
+        default=0.0,
+        help="depth 校正算出的 x/y 方向跟平台不符時，用這個旋轉角度修正（度）",
+    )
+    p.add_argument(
+        "--depth-flip-x", action="store_true", help="depth 校正的 x 方向相反時加這個"
+    )
+    p.add_argument(
+        "--depth-flip-y", action="store_true", help="depth 校正的 y 方向相反時加這個"
     )
     p.add_argument(
         "--no-preview", action="store_true", help="不開預覽視窗（例如沒有螢幕環境）"
@@ -284,9 +321,85 @@ def run_calibration(
     return calib
 
 
+def run_depth_calibration(
+    tracker: BallTracker,
+    out_path: str,
+    ball_diameter_mm: float,
+    rotation_deg: float,
+    flip_x: bool,
+    flip_y: bool,
+    trail: viz.Trail,
+) -> depth_calibration.DepthCalibration | None:
+    """互動式深度校正：只需要 1 個參考點。
+
+    把球放在平台中心（視為座標原點），量出鏡頭到球的實際垂直距離 (mm)——這通
+    常比在圓形平台上標定、測量多組精確 x/y 座標容易，只是一條直線距離。輸入
+    距離後在預覽視窗按 SPACE，記錄當下偵測到的像素位置與視覺直徑，換算出相機
+    焦距（見 depth_calibration.py 的公式）。
+
+    假設鏡頭垂直架在平台正上方、光軸對準平台中心；x/y 方向是否符合平台慣例
+    （跟 g/t 指令同一套）需要之後移動球實際確認，不對的話用 rotation_deg/
+    flip_x/flip_y 修正。
+    """
+    print(
+        "== 深度校正（1 點）==\n"
+        "把球放在平台中心（座標視為原點），量出鏡頭到球中心的實際垂直距離 "
+        "(mm)，輸入該距離（建議鏡頭確實垂直架在平台正上方，結果才準確）。"
+    )
+    try:
+        raw = input("鏡頭到球（平台中心處）的距離 (mm)：").strip()
+    except EOFError:
+        print("\n（沒有可輸入的終端機，取消深度校正）")
+        return None
+    try:
+        distance_mm = float(raw)
+    except ValueError:
+        print("格式錯誤，需要一個數字，取消深度校正")
+        return None
+    if distance_mm <= 0:
+        print("錯誤：距離必須大於 0，取消深度校正")
+        return None
+
+    print("請把球放在平台中心，對準後按視窗內的 SPACE 記錄（ESC 放棄）")
+    while True:
+        ok, frame = tracker.read_frame()
+        if not ok:
+            continue
+        det, mask = tracker.detect(frame)
+        if det.present:
+            text = (
+                f"distance={distance_mm:.1f}mm diameter={det.radius * 2:.1f}px "
+                "SPACE=capture ESC=cancel"
+            )
+        else:
+            text = "沒有偵測到球，請對準中心"
+        _show_views(frame, mask, det, text, trail)
+        key = cv2.waitKey(1) & 0xFF
+        if key == 27:  # ESC
+            print("已放棄深度校正")
+            return None
+        if key == 32 and det.present:  # SPACE
+            try:
+                calib = depth_calibration.DepthCalibration.from_reference(
+                    det.radius * 2,
+                    distance_mm,
+                    (det.px, det.py),
+                    ball_diameter_mm,
+                    rotation_deg,
+                    flip_x,
+                    flip_y,
+                )
+            except ValueError as e:
+                print(f"錯誤：{e}，取消深度校正")
+                return None
+            calib.save(out_path)
+            print(f"深度校正完成（focal_px={calib.focal_px:.1f}），已存到 {out_path}")
+            return calib
+
+
 def run_tracking(
     tracker: BallTracker,
-    calib: calibration.Calibration,
+    calib: CalibrationLike,
     link: serial_link.FirmwareLink | None,
     args: argparse.Namespace,
     trail: viz.Trail,
@@ -313,7 +426,7 @@ def run_tracking(
             if link is not None and now - last_send >= min_interval:
                 last_send = now
                 if det.present and calib.calibrated:
-                    mx, my = calib.to_platform_mm(det.px, det.py)
+                    mx, my = calib.to_platform_mm(det)
                     link.send_ball(True, mx, my)
                 else:
                     if det.present and not calib.calibrated and not warned_uncalibrated:
@@ -325,7 +438,7 @@ def run_tracking(
 
             if not args.no_preview:
                 if det.present and calib.calibrated:
-                    mx, my = calib.to_platform_mm(det.px, det.py)
+                    mx, my = calib.to_platform_mm(det)
                     text = f"present mm=({mx:+.1f},{my:+.1f}) area={det.area:.0f}"
                 elif det.present:
                     text = f"present px=({det.px:.0f},{det.py:.0f}) 未校正 area={det.area:.0f}"
@@ -386,11 +499,27 @@ def main(argv: list[str] | None = None) -> int:
                 print("錯誤：尚未設定目標顏色，無法偵測，結束程式", file=sys.stderr)
                 return 1
 
-        calib = calibration.Calibration.try_load(args.calibration)
-        if args.calibrate or not calib.calibrated:
-            result = run_calibration(tracker, args.calibration, trail)
-            if result is not None:
-                calib = result
+        calib: CalibrationLike
+        if args.calibration_method == "depth":
+            calib = depth_calibration.DepthCalibration.try_load(args.depth_calibration)
+            if args.calibrate or not calib.calibrated:
+                depth_result = run_depth_calibration(
+                    tracker,
+                    args.depth_calibration,
+                    args.ball_diameter_mm,
+                    args.depth_rotation_deg,
+                    args.depth_flip_x,
+                    args.depth_flip_y,
+                    trail,
+                )
+                if depth_result is not None:
+                    calib = depth_result
+        else:
+            calib = calibration.Calibration.try_load(args.calibration)
+            if args.calibrate or not calib.calibrated:
+                points_result = run_calibration(tracker, args.calibration, trail)
+                if points_result is not None:
+                    calib = points_result
         if not calib.calibrated:
             print("警告：尚未校正位置，偵測到的球只會顯示像素座標，不會送給韌體。")
 

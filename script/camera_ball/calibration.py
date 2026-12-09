@@ -17,11 +17,19 @@ import os
 import cv2
 import numpy as np
 
+from .tracker import Detection
+
 DEFAULT_PATH = os.path.join(os.path.dirname(__file__), "calibration.json")
 
 
 class Calibration:
-    """封裝一個像素→平台 mm 的 3x3 透視變換矩陣。"""
+    """封裝一個像素→平台 mm 的 3x3 透視變換矩陣。
+
+    `to_platform_mm()` 吃一個 `Detection`（只用 px/py，忽略 radius）而不是
+    裸的 px/py 數字，是為了跟 `depth_calibration.DepthCalibration`（需要
+    radius 換算深度）共用同一個呼叫介面，`__main__.py`/`worker.py` 才能用
+    同一行 `calib.to_platform_mm(det)` 處理兩種校正方式，不必各自判斷型別。
+    """
 
     def __init__(self, homography: np.ndarray | None = None):
         self.h = homography
@@ -30,10 +38,10 @@ class Calibration:
     def calibrated(self) -> bool:
         return self.h is not None
 
-    def to_platform_mm(self, px: float, py: float) -> tuple[float, float]:
+    def to_platform_mm(self, det: Detection) -> tuple[float, float]:
         if self.h is None:
             raise RuntimeError("尚未校正，請先執行 --calibrate 或指定校正檔")
-        pt = np.array([[[px, py]]], dtype=np.float64)
+        pt = np.array([[[det.px, det.py]]], dtype=np.float64)
         out = cv2.perspectiveTransform(pt, self.h)
         return float(out[0, 0, 0]), float(out[0, 0, 1])
 

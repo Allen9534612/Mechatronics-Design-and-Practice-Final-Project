@@ -138,12 +138,25 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   設定目標色相，不是單純灰階亮度門檻——實測背景比目標物亮時單純亮度門檻會
   選錯，色相對這種情況更穩健），找最大的合格輪廓用影像矩算形心。`color.py`：色相設定的存檔/讀檔，
   跟下面的幾何校正是分開的兩個檔案（`color.json`/`calibration.json`），換球
-  顏色或光源不需要重做位置校正、反之亦然。`calibration.py`：像素→平台 mm
+  顏色或光源不需要重做位置校正、反之亦然。位置校正有兩種，由
+  `--calibration-method {points,depth}` 選（`Calibration`/`DepthCalibration`
+  都實作同一個 `calibrated`/`to_platform_mm(det)` 介面，`__main__.py`/
+  `worker.py` 不用分別判斷型別）：`calibration.py`（預設）：像素→平台 mm
   的透視變換（homography，`cv2.findHomography`，至少 4 組對應點），校正點
   用的 mm 座標要跟既有的 `g`/`t` 指令同一套（盤面中心為原點），這樣鏡頭量
   到的位置才能直接接上現有的 PID/目標點邏輯；校正完成後韌體不再對鏡頭來源
   套用 `SENSOR_ROTATION_DEG`/`SENSOR_FLIP_X/Y`（那是給 ToF 座標用的，鏡頭的
-  透視校正已經做完全部的座標轉換）。`serial_link.py`：跟 `heatmap.py` 功能
+  透視校正已經做完全部的座標轉換）。`depth_calibration.py`：只需要 1 個參考
+  點——把球放在平台中心、量一次鏡頭到球的垂直距離，用針孔相機的相似三角形
+  關係（`diameter_px * distance_mm / ball_diameter_mm` 反推焦距像素值）反推
+  深度，再用深度把像素位置換算成平台 mm；比多點校正省事（不用在圓形平台上
+  標定、測量多組精確 x/y 座標），但精確度較差，**假設鏡頭垂直架在平台正上
+  方**，鏡頭角度沒有完全垂直、或偵測到的球輪廓大小有雜訊，都會直接變成深度
+  誤差（連帶讓 x/y 也錯，因為兩者共用同一個深度值）；球的真實直徑（預設
+  40mm 標準乒乓球）量不準也會線性反映到誤差上；x/y 方向的翻轉/旋轉
+  （`flip_x`/`flip_y`/`rotation_deg`）要上機移動球確認，不是校正過程自動
+  推出來的，跟 ToF 的 `SENSOR_ROTATION_DEG`/`SENSOR_FLIP_X/Y` 是類似的事後
+  校正手段。`serial_link.py`：跟 `heatmap.py` 功能
   類似但獨立實作的最小序列埠橋接（`find_port()` 偵測邏輯相同，見該函式說
   明），送 `i cam`/`i ir` 切換來源、`e x y`/`e none` 持續推送偵測結果。
   `__main__.py`：`python -m camera_ball`（在 `script/` 目錄下執行）的 CLI，
@@ -1417,3 +1430,53 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     `1.0`）、`CAP_PROP_AUTOFOCUS`/`CAP_PROP_AUTO_WB` 的行為不受影響（跟修
     正前一樣，對焦印警告、白平衡成功關閉）。`heatmap.py --camera` 的 4 視
     窗現象用 `xwininfo` 驗證過，見上一段。
+- 2026-12-09（接續）：新增 `depth_calibration.py`，用球的視覺大小（直徑）推
+  算深度，取代多點位置校正——起因是使用者問「有辦法不位置校正嗎，靠真實球
+  的大小和影像中的球大小推算高度」，先解釋這類方法最少仍需要 1 個參考點
+  （鏡頭焦距必須從某處推出來），使用者確認後選擇做這個簡化版，並澄清真正
+  的動機不是嫌 4~8 點太多，而是「平台位置不好實際量測」——這點對設計方向很
+  重要：這個方法真正解決的是「只需要一個最容易確定的點（平台中心）、量一條
+  垂直距離（用捲尺量鏡頭到球的距離，不是在圓形平台上標定精確 x/y 座標）」，
+  不是單純「點數變少」。
+  - 原理（針孔相機相似三角形）：`focal_px = 已知距離下量到的直徑(px) *
+    已知距離(mm) / 真實直徑(mm)`，之後 `深度(mm) = focal_px * 真實直徑(mm) /
+    目前直徑(px)`，`平台座標 = (目前像素位置 − 校正時的像素原點) * 深度 /
+    focal_px`。跟 `calibration.py` 的多點 homography 比，代價是精確度——
+    homography 完全不管鏡頭角度/畸變，這個方法**假設鏡頭垂直架在平台正上
+    方**，角度沒對準、或球偵測到的輪廓大小有雜訊都會直接變成深度誤差（連
+    帶讓 x/y 也錯，因為兩者共用同一個深度值）。
+  - 為了讓兩種校正方式能被上層程式碼一致呼叫，把 `calibration.Calibration.
+    to_platform_mm()` 的參數從裸的 `(px, py)` 改成吃一個 `Detection`（只用
+    `det.px`/`det.py`，忽略 `det.radius`），`DepthCalibration.to_platform_mm
+    (det)` 則三個欄位都要用（`det.radius*2` 換算直徑）——這樣
+    `__main__.py`/`worker.py` 的呼叫端可以統一寫
+    `calib.to_platform_mm(det)`，不必判斷現在是哪一種校正物件。新增型別別名
+    `CalibrationLike = Calibration | DepthCalibration` 方便標註。
+  - `__main__.py` 新增 `--calibration-method {points,depth}`（預設
+    `points`，不改變既有行為）、`--depth-calibration`（校正檔路徑）、
+    `--ball-diameter-mm`（預設 40mm 標準乒乓球）、`--depth-rotation-deg`/
+    `--depth-flip-x`/`--depth-flip-y`（x/y 方向跟平台不符時的事後修正，見
+    `depth_calibration.py` 的說明）、新增 `run_depth_calibration()`：互動
+    流程是先 `input()` 問鏡頭到球（平台中心）的垂直距離，再進預覽迴圈等待
+    使用者把球放到中心、按 SPACE 記錄當下的像素位置與視覺直徑算出焦距。
+    `worker.py`（`heatmap.py --camera` 整合用）同步新增
+    `calibration_method`/`depth_calibration_path` 參數；`heatmap.py` 新增
+    `--camera-calibration-method`/`--camera-calibration`（改成只對應多點校
+    正）/`--camera-depth-calibration`，未校正時的警告訊息會依照目前選的
+    method 印出對應的校正指令。
+  - 驗證：`ruff format`/`ruff check`/`mypy` 全部通過（10 個檔案）。合成測
+    試（假設已知相機焦距 1000px、球直徑 40mm，模擬 4 組不同 x/y/深度的偵測
+    結果，`from_reference()` 反推焦距誤差 <1e-6，`to_platform_mm()` 換算回
+    原始 x/y 誤差 <1e-3mm；`flip_x`+`rotation_deg=90` 的座標轉換驗證正確；
+    存檔/讀檔 round-trip、未校正時丟 `RuntimeError`、直徑/距離 <=0 丟
+    `ValueError` 都個別驗證過）。**實機部分**：這次鏡頭在測試過程中又被拔
+    掉又插回（第三次了，這次是因為使用者同時在量測/操作實體裝置），用這台
+    機器上真正的 `/dev/video2`（鏡頭重新插上後）與內建鏡頭 `/dev/video0`
+    （鏡頭拔掉時的備援）跑過 `run_depth_calibration()` 的互動流程（輸入
+    距離 300mm 後正確進入預覽迴圈等待 SPACE），以及 `heatmap.py --camera
+    --camera-calibration-method depth` 整合路徑，兩者都無例外、警告訊息正
+    確顯示對應的校正指令。**沒有實際用已知直徑的球、已知距離完成一次真正
+    的深度校正**（這台機器附近沒有可靠量到距離的球跟捲尺），所以 1 點校正
+    後的實際換算準確度、x/y 方向是否符合平台慣例，都還沒有實機數據，需要
+    使用者在真實平台上用 `--calibrate --calibration-method depth` 跑一次
+    並移動球確認方向。
