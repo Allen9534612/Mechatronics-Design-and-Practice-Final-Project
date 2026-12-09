@@ -59,7 +59,7 @@ static constexpr float BALL_MIN_PEAK_LOG10_8X8 = 2.9f;
 static constexpr int BALL_MIN_ZONES_8X8 = 3;
 static constexpr float BALL_SPIKE_JUMP_LOG10_4X4 = 2.0f;
 static constexpr float BALL_RISE_LOG10_4X4 = 0.4f;
-static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.9f;
+static constexpr float BALL_MIN_PEAK_LOG10_4X4 = 2.8f;
 static constexpr int BALL_MIN_ZONES_4X4 = 2;
 
 // 次格點內插的軟性權重地板：重心除了區塊本身，也把外圍一圈鄰居（強度 >
