@@ -2,5 +2,6 @@ pygame>=2.5
 pyserial>=3.5
 moderngl>=5.8
 numpy>=1.24
+opencv-python>=4.9  # camera_ball/ 用，需要含 GUI（imshow）的版本，不要裝 opencv-python-headless
 clang-format
 ruff

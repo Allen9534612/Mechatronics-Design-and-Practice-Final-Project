@@ -87,6 +87,13 @@ static constexpr int BALL_MISS_TOLERANCE_FRAMES = 3;
 // 誤判；但鏡面殘留固定不動，這個半徑內的候選正常情況下不會是它。
 static constexpr float BALL_TRACK_CONTINUITY_RADIUS_MM = 20.0f;
 
+// 鏡頭球位置輸入（host 端用 OpenCV 二值化找球心，見 script/camera_ball/）：
+// i 指令切換球位置來源（ir/cam），e 指令持續推送偵測結果，已是平台座標
+// （host 端自行做像素→mm 的透視校正，不套用下面的 SENSOR_ROTATION/FLIP，那
+// 是給 ToF 感測器座標用的）。逾時沒收到任何 e 指令（不論有沒有偵測到球）就
+// 視為 host 斷線，強制球不在，避免卡在最後一次「有球」的狀態一直不放。
+static constexpr uint32_t CAMERA_BALL_TIMEOUT_MS = 500;
+
 // 感測器座標轉平台座標：先翻轉，再逆時針旋轉。
 static constexpr float SENSOR_ROTATION_DEG = 0.0f;
 static constexpr bool SENSOR_FLIP_X = true;

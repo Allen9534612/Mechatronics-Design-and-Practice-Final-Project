@@ -24,6 +24,11 @@ enum Mode {
     MODE_BOUNCE  // 閉迴路彈跳：垂直正弦（自己鎖相）+ 水平 PID
 };
 
+// 球位置來源，跟 Mode 正交：Mode 決定「怎麼用球位置」，BallSource 決定「球
+// 位置從哪裡來」。預設紅外線陣列；i 指令切換，e 指令持續推送鏡頭端（host 端
+// 二值化）偵測到的球位置。
+enum BallSource { BALL_SOURCE_IR, BALL_SOURCE_CAMERA };
+
 // 球位置，座標單位為 mm。
 struct BallReading {
     bool present;
@@ -129,6 +134,15 @@ BallReading irBall = {false, 0.0f, 0.0f};
 // 為待確認、濾波值沒變，仍視為新幀）；供控制迴圈算微分項的真實 dt 用，見
 // BalanceController::update() 的 newSample/measDt。
 uint32_t ballFrameMs = 0;
+
+// 球位置來源（i 指令切換）；camBall 是鏡頭端（e 指令）持續推送的球位置，已
+// 是平台座標 mm。camFrameMs 比照 ballFrameMs，只在「偵測到球」的 e 指令更新；
+// camLastMsgMs 則是任何 e 指令都更新，用來判斷 host 是否還活著（見 Config.h
+// 的 CAMERA_BALL_TIMEOUT_MS）。
+BallSource ballSource = BALL_SOURCE_IR;
+BallReading camBall = {false, 0.0f, 0.0f};
+uint32_t camFrameMs = 0;
+uint32_t camLastMsgMs = 0;
 bool servoReady = false;  // PCA9685 是否偵測到。
 Preferences prefs;
 float lastDistMm = 0.0f;  // 供 STAT 回報。
@@ -454,6 +468,11 @@ void printHelp() {
     Serial.println("  n            球離開盤面，回水平");
     Serial.println("  r            （紅外線模式）恢復自動控制");
     Serial.println("  g x y        設定目標點（mm，盤面中心為原點）");
+    Serial.println(
+        "  i ir / i cam   球位置來源：紅外線陣列 / 鏡頭（見 "
+        "script/camera_ball/）");
+    Serial.println(
+        "  e x y / e none   鏡頭持續推送球位置（host 端用，平台座標 mm）");
     Serial.println("  t 傾角 方向   直接傾斜：往「方向」那側往下傾，例：t 5 0");
     Serial.println("  l            回水平");
     Serial.println(
@@ -539,6 +558,12 @@ void printStatus() {
     loopMaxMs = 0;  // 讀過就重設，方便觀察某個動作造成的尖峰。
     sensorMaxMs = 0;
     Serial.printf("伺服驅動: %s\n", servoReady ? "已連線" : "未偵測到");
+    Serial.printf(
+        "球位置來源: %s\n",
+        ballSource == BALL_SOURCE_CAMERA
+            ? (camBall.present ? "鏡頭（收到資料）"
+                               : "鏡頭（尚未收到資料或已逾時，球視為不在）")
+            : "紅外線陣列 (ToF)");
     Serial.printf("高度: %.1f mm  最大傾角: %.1f 度\n", height, maxTilt);
     Serial.printf("PID: kp=%.4f ki=%.4f kd=%.4f\n", pid.kp, pid.ki, pid.kd);
     Serial.printf("模擬球: %s (%.1f, %.1f)  目標: (%.1f, %.1f)\n",
@@ -558,21 +583,24 @@ void printStatus() {
 // 輸出一行狀態，欄位順序需與 script/heatmap.py 的 STAT_FIELDS 一致：
 // STAT,mode,present,x,y,theta,phi,s1,s2,s3,kp,ki,kd,targetX,targetY,height,
 //      maxTilt,distMm,validZones,integX,integY,outAlpha,dAlpha,integLimit,
-//      hMin,hMax,servoMin,servoMax
-// mode 為 Mode 的數值，x、y 為平台座標（mm）。最後四欄是 Config.h 的高度與
-// 伺服安全角度上下限，GUI 以此為準，不要在 GUI 另外寫死。
+//      hMin,hMax,servoMin,servoMax,orbitSettling,orbitAngle,bdelay1,bdelay2,
+//      bdelay3,ballSource
+// mode 為 Mode 的數值，x、y 為平台座標（mm）。hMin/hMax/servoMin/servoMax 是
+// Config.h 的高度與伺服安全角度上下限，GUI 以此為準，不要在 GUI 另外寫死。
+// ballSource 為 BallSource 的數值（0=紅外線陣列，1=鏡頭，見 i/e 指令）。
 void printStat(bool present, float px, float py) {
     Serial.printf(
         "STAT,%d,%d,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.1f,"
         "%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,"
-        "%.1f,%d,%.1f,%u,%u,%u\n",
+        "%.1f,%d,%.1f,%u,%u,%u,%d\n",
         (int)mode, present ? 1 : 0, px, py, tiltTheta, tiltPhi, lastServo[0],
         lastServo[1], lastServo[2], pid.kp, pid.ki, pid.kd, targetX, targetY,
         height, maxTilt, lastDistMm, lastValidZones, pid.integralX(),
         pid.integralY(), pid.outputAlpha, pid.dAlpha, pid.integralLimit,
         minUsableHeight(), maxUsableHeight(), SERVO_SAFE_MIN_DEG,
         SERVO_SAFE_MAX_DEG, orbitSettling ? 1 : 0, orbitAngleDeg,
-        motorBounceDelayMs[0], motorBounceDelayMs[1], motorBounceDelayMs[2]);
+        motorBounceDelayMs[0], motorBounceDelayMs[1], motorBounceDelayMs[2],
+        (int)ballSource);
 }
 
 // 以空白或逗號切字，回傳字詞數。
@@ -676,6 +704,35 @@ void handleCommand(char* line) {
                 setBall(v[0], v[1]);
             else
                 Serial.println(">> 格式：b x y");
+            break;
+
+        case 'i':  // 球位置來源：ir（紅外線陣列）/ cam（鏡頭，host 端二值化）。
+            if (n >= 2 && tolower(tok[1][0]) == 'c') {
+                ballSource = BALL_SOURCE_CAMERA;
+                camBall.present = false;  // 切換當下視為尚未收到資料。
+                Serial.println(
+                    ">> 球位置來源：鏡頭（host 端需持續送 e 指令，逾時 "
+                    "500ms 視為斷線、球不在）");
+            } else if (n >= 2 && tolower(tok[1][0]) == 'i') {
+                ballSource = BALL_SOURCE_IR;
+                Serial.println(">> 球位置來源：紅外線陣列 (ToF)");
+            } else {
+                Serial.printf(
+                    ">> 目前球位置來源：%s。格式：i ir | i cam\n",
+                    ballSource == BALL_SOURCE_CAMERA ? "鏡頭" : "紅外線陣列");
+            }
+            break;
+
+        case 'e':  // 鏡頭持續推送球位置（已是平台座標 mm），例：e 12.3 -4.5
+            camLastMsgMs = millis();
+            if (n >= 2 && tolower(tok[1][0]) == 'n') {
+                camBall.present = false;
+            } else if (parseNumbers(tok, n, 1, 2, v)) {
+                camBall = {true, v[0], v[1]};
+                camFrameMs = camLastMsgMs;
+            } else {
+                Serial.println(">> 格式：e x y（平台座標 mm）| e none");
+            }
             break;
 
         case 'n':
@@ -1409,27 +1466,48 @@ void loop() {
     float dt = (now - lastControl) / 1000.0f;
     lastControl = now;
 
-    BallReading ball;
-    bool present = readBallPosition(ball);
+    // 鏡頭來源逾時：太久沒收到任何 e 指令（不論有沒有球），視為 host 斷線，
+    // 強制球不在，避免卡在最後一次「有球」的狀態一直不放。只在真的切換到
+    // 鏡頭來源時才檢查，IR 來源不受影響。
+    if (ballSource == BALL_SOURCE_CAMERA && camBall.present &&
+        (now - camLastMsgMs) > CAMERA_BALL_TIMEOUT_MS) {
+        camBall.present = false;
+    }
 
-    // 感測器幀率（例如 4x4 的 60Hz）跟控制週期（50Hz）不同步，判斷這個控制
-    // tick 讀到的是不是真的新一幀，微分項要用真實幀間隔 measDt，見
-    // BalanceController::update() 的說明。
+    bool present;
+    float px = 0, py = 0;
+    uint32_t activeFrameMs;
+    if (ballSource == BALL_SOURCE_CAMERA) {
+        present = camBall.present;
+        // 鏡頭來源已經是平台座標（host 端自行做像素→mm 的透視校正），不再
+        // 套用 sensorToPlatform() 的旋轉/翻轉——那是給 ToF 感測器座標用的。
+        if (present) {
+            px = camBall.x;
+            py = camBall.y;
+        }
+        activeFrameMs = camFrameMs;
+    } else {
+        BallReading ball;
+        present = readBallPosition(ball);
+        if (present) sensorToPlatform(ball.x, ball.y, px, py);
+        activeFrameMs = ballFrameMs;
+    }
+
+    // 感測器幀率（例如 4x4 的 60Hz，或鏡頭的 30Hz）跟控制週期（50Hz）不同
+    // 步，判斷這個控制 tick 讀到的是不是真的新一幀，微分項要用真實幀間隔
+    // measDt，見 BalanceController::update() 的說明。
     bool newBallSample = false;
     float measDt = 0.0f;
     if (present) {
-        if (hasUsedBallFrame && ballFrameMs != lastUsedBallFrameMs) {
+        if (hasUsedBallFrame && activeFrameMs != lastUsedBallFrameMs) {
             newBallSample = true;
-            measDt = (ballFrameMs - lastUsedBallFrameMs) / 1000.0f;
+            measDt = (activeFrameMs - lastUsedBallFrameMs) / 1000.0f;
         }
-        lastUsedBallFrameMs = ballFrameMs;
+        lastUsedBallFrameMs = activeFrameMs;
         hasUsedBallFrame = true;
     } else {
         hasUsedBallFrame = false;
     }
-
-    float px = 0, py = 0;
-    if (present) sensorToPlatform(ball.x, ball.y, px, py);
 
     if (now - lastStat >= STAT_PERIOD_MS) {
         lastStat = now;

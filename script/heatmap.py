@@ -89,6 +89,7 @@ STAT_FIELDS = [
     "bdelay1",
     "bdelay2",
     "bdelay3",
+    "ball_source",  # 0=紅外線陣列 1=鏡頭（見 include/Config.h 的 BallSource）
 ]
 # 位置對應韌體的 enum Mode，新模式只能附加在末端。
 MODE_NAMES = [
@@ -430,6 +431,11 @@ class DemoLink:
         self.sweep_theta, self.sweep_period, self.sweep_t0 = 5.0, 2.0, 0.0
         self.orbit_radius, self.orbit_period, self.orbit_t0 = 20.0, 3.0, 0.0
         self.offsets = [0.0, -4.5, -4.0]
+        # 球位置來源：0=紅外線陣列（自己模擬球物理）、1=鏡頭（camera_ball/ 這
+        # 類外部來源用 e 指令推送，demo 只是原樣採用、不另外模擬物理）。
+        self.ball_source = 0
+        self.cam_present = False
+        self.cam_x = self.cam_y = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True)
         tel.status, tel.connected = "DEMO 模擬資料", True
 
@@ -549,6 +555,24 @@ class DemoLink:
                         self.tel.add_log(
                             f">> 錯誤：角度需在 {SERVO_MIN_DEG:.0f} ~ {SERVO_MAX_DEG:.0f} 之間"
                         )
+                elif c == "i" and len(p) == 2:
+                    if p[1][0].lower() == "c":
+                        self.ball_source = 1
+                        self.cam_present = False
+                        self.tel.add_log(">> 球位置來源：鏡頭")
+                    elif p[1][0].lower() == "i":
+                        self.ball_source = 0
+                        self.tel.add_log(">> 球位置來源：紅外線陣列 (ToF)")
+                    else:
+                        self.tel.add_log(">> 格式：i ir | i cam")
+                elif c == "e":
+                    if len(p) >= 2 and p[1][0].lower() == "n":
+                        self.cam_present = False
+                    elif len(p) == 3:
+                        self.cam_x, self.cam_y = float(p[1]), float(p[2])
+                        self.cam_present = True
+                    else:
+                        self.tel.add_log(">> 格式：e x y | e none")
                 elif c == "o":
                     if len(p) > 1 and p[1].lower() == "r":
                         self.offsets = [0.0, -4.5, -4.0]
@@ -580,9 +604,17 @@ class DemoLink:
         while self.running:
             t0 = time.time()
             with self.lock:
-                present = (
-                    t0 > self.off_until and abs(self.bx) < 70 and abs(self.by) < 70
-                )
+                if self.ball_source == 1:
+                    # 鏡頭來源：球位置完全由 e 指令決定，不跑下面的自主物理
+                    # 模擬（那是給「demo 自己假裝一顆球」用的）。
+                    present = self.cam_present
+                    if present:
+                        self.bx, self.by = self.cam_x, self.cam_y
+                    self.vx = self.vy = 0.0
+                else:
+                    present = (
+                        t0 > self.off_until and abs(self.bx) < 70 and abs(self.by) < 70
+                    )
                 orbit_angle_deg = 0.0
                 if self.mode in (0, 5):
                     if self.mode == 5:
@@ -614,19 +646,27 @@ class DemoLink:
                     ) % 360.0
                 elif self.mode == 4:
                     self.theta = 0.0
-                a = 9810.0 * 5.0 / 7.0 * math.sin(math.radians(self.theta)) * 0.15
-                self.vx = (self.vx + a * math.cos(math.radians(self.phi)) * dt) * 0.99
-                self.vy = (self.vy + a * math.sin(math.radians(self.phi)) * dt) * 0.99
-                self.bx += self.vx * dt
-                self.by += self.vy * dt
-                if (
-                    not present
-                    and t0 > self.off_until
-                    and (abs(self.bx) >= 70 or abs(self.by) >= 70)
-                ):
-                    self.off_until = t0 + 1.5
-                    self.bx, self.by = random.uniform(-45, 45), random.uniform(-45, 45)
-                    self.vx = self.vy = 0.0
+                if self.ball_source == 0:
+                    a = 9810.0 * 5.0 / 7.0 * math.sin(math.radians(self.theta)) * 0.15
+                    self.vx = (
+                        self.vx + a * math.cos(math.radians(self.phi)) * dt
+                    ) * 0.99
+                    self.vy = (
+                        self.vy + a * math.sin(math.radians(self.phi)) * dt
+                    ) * 0.99
+                    self.bx += self.vx * dt
+                    self.by += self.vy * dt
+                    if (
+                        not present
+                        and t0 > self.off_until
+                        and (abs(self.bx) >= 70 or abs(self.by) >= 70)
+                    ):
+                        self.off_until = t0 + 1.5
+                        self.bx, self.by = (
+                            random.uniform(-45, 45),
+                            random.uniform(-45, 45),
+                        )
+                        self.vx = self.vy = 0.0
                 n = self.n
                 pitch = 60.0 / n
                 gx = (n - 1) / 2 + math.degrees(math.atan2(self.bx, 300)) / pitch
@@ -677,6 +717,7 @@ class DemoLink:
                                 self.delay[0],
                                 self.delay[1],
                                 self.delay[2],
+                                self.ball_source,
                             ],
                         )
                     )
@@ -1407,6 +1448,12 @@ class App:
         card_rows(
             "02  球位置",
             [
+                (
+                    "來源",
+                    ("鏡頭" if stat["ball_source"] > 0.5 else "紅外線陣列")
+                    if has
+                    else "—",
+                ),
                 ("偵測", "有球" if present else "無球"),
                 ("格點", f"({d['cx']:.2f}, {d['cy']:.2f})" if present else "—"),
                 (

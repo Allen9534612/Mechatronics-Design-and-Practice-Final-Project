@@ -82,8 +82,14 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   5. `lib/PlatformKinematics`：移植自 I-M-Robotics-Lab/Ball-Balancing-Robot 的三軸逆向運動學，`solveSpherical(theta, phi, h, modelDeg[3])` 與 `computeMaxTilt(h)`。
   6. `lib/ServoMotor`：透過 PCA9685（接在 `Wire1`，與感測器分開的匯流排）輸出 PWM，`setAngle(channel, angle)`。
   `main.cpp` 的 `modelToServo()` 依 `servoCal`（neutral/gain/offset/限幅）把模型角轉成伺服角。`maxTilt = min(運動學可達最大傾角, MAX_TILT_DEG)`。
+  球位置來源（`BallSource`）跟上面的流程是正交的開關：預設紅外線陣列（步驟
+  1~3），`i cam` 切到鏡頭（host 端 `script/camera_ball/` 二值化找形心、自己做
+  像素→平台 mm 的透視校正後用 `e x y`/`e none` 持續推送），直接跳過步驟 1~3、
+  從步驟 4 的 PID 開始；兩者共用同一份 `BalanceController`/運動學/伺服輸出，
+  只有「球位置從哪裡來」不同。逾時沒收到 `e` 指令（`CAMERA_BALL_TIMEOUT_MS`）
+  視為 host 斷線、強制球不在。
 - 序列埠：`DATA,<N>,<N*N 個距離>,<gridX>,<gridY>` 供 `script/heatmap.py` 使用，**gridX/gridY 維持格點座標、無球為 -1**；指令列表輸入 `?` 查看。
-- 序列埠另有 `STAT,mode,present,x,y,theta,phi,s1,s2,s3,kp,ki,kd,targetX,targetY,height,maxTilt,distMm,validZones,integX,integY,outAlpha,dAlpha,integLimit,hMin,hMax,servoMin,servoMax`（每 `STAT_PERIOD_MS` 一次，不受模式限制；由 `main.cpp` 的 `printStat()` 輸出）。韌體不再週期性輸出人類可讀狀態列，指令回覆（`>>` 開頭）與 `s` 指令仍保留。**改欄位時 `script/heatmap.py` 的 `STAT_FIELDS` 要同步。**
+- 序列埠另有 `STAT,mode,present,x,y,theta,phi,s1,s2,s3,kp,ki,kd,targetX,targetY,height,maxTilt,distMm,validZones,integX,integY,outAlpha,dAlpha,integLimit,hMin,hMax,servoMin,servoMax,orbitSettling,orbitAngle,bdelay1,bdelay2,bdelay3,ballSource`（每 `STAT_PERIOD_MS` 一次，不受模式限制；由 `main.cpp` 的 `printStat()` 輸出）。韌體不再週期性輸出人類可讀狀態列，指令回覆（`>>` 開頭）與 `s` 指令仍保留。**改欄位時 `script/heatmap.py` 的 `STAT_FIELDS` 要同步。**
 - `script/heatmap.py`：moderngl（OpenGL 3.3）+ pygame 的監控 GUI，視窗可任意縮放（版面等比例縮放），配色為中性灰階加單一強調色。左側為資料流數值（感測器 → 位置估測 → PID → 伺服），中間為距離熱圖（色階依畫面內距離範圍自動調整）、球位置、傾斜方向與韌體訊息，右側分兩欄，為可調項（第一欄：解析度、自動/回水平、PID、濾波與積分；第二欄：目標點、高度、伺服角度與原點、指令輸入框、提示）與懸停提示。pyserial 背景執行緒收發並自動重連，顯示值一律以 STAT 為準。程式以 DPI-aware 啟動（避免 Windows 縮放造成模糊），啟動時偵測顯卡並在左下角顯示實際渲染的 GPU；用到內顯而系統有獨顯時會警示，`--gpu high` 可寫入 Windows 圖形偏好（`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`）並重新啟動。GUI 內的 `SERVO_MIN_DEG/MAX_DEG` 需與 Config.h 一致。
 - PID 濾波：`f 輸出α D的α 積分上限` 設定 `outputAlpha`/`dAlpha`/`integralLimit`（α 需在 (0,1]、上限 >= 0，不清除積分，不存 NVS，重開機回到 `Config.h` 預設）。
 - 伺服原點校正：`d a1 a2 a3` 直接設定三顆伺服的實際角度（不加 offset，限制在各自的 `minDeg~maxDeg`，進入「直接角度」模式、自動平衡暫停）；`o` 把目前的 `d` 角度寫入為水平原點（`offset = 角度 − neutral`，存進 ESP32 的 NVS 並在開機時載入，斷電保留；只在直接角度模式且 PCA9685 有連線時允許）；`o r` 還原成 `Config.h` 的 `SERVO_CAL_DEFAULT` 並清除儲存值。`l`（回水平）與自動平衡都以 `neutral + offset` 為水平角度。GUI 的「伺服角度與原點」卡片對應這三個指令（寫入原點要在 3 秒內按兩次確認）。
@@ -106,6 +112,33 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   控制迴圈，沒有額外引入大延遲。半徑上限與週期下限（`ORBIT_MAX_RADIUS_MM` /
   `ORBIT_MIN_PERIOD_S`）都只是保守的起始猜測，沒有機構上的限制，需要上機測試
   調整。
+- `script/camera_ball/`：host 端的鏡頭球位置追蹤套件（720p30fps USB 攝影機，
+  跟 ToF 完全獨立、可切換的另一種球位置依據），不依賴 pygame/moderngl，只用
+  opencv-python + pyserial，避免跟 `heatmap.py` 的重量級 GUI 依賴耦合在一起。
+  `tracker.py`：開攝影機（`CAP_PROP_FOURCC` 必須設 MJPG 才能拿到真正 30fps，
+  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、灰階二值化
+  （固定門檻或 Otsu 自動門檻，`--invert` 給「球比背景暗」的情況）、
+  找最大的合格輪廓用影像矩算形心。`calibration.py`：像素→平台 mm 的透視變
+  換（homography，`cv2.findHomography`，至少 4 組對應點），校正點用的 mm
+  座標要跟既有的 `g`/`t` 指令同一套（盤面中心為原點），這樣鏡頭量到的位置才
+  能直接接上現有的 PID/目標點邏輯；校正完成後韌體不再對鏡頭來源套用
+  `SENSOR_ROTATION_DEG`/`SENSOR_FLIP_X/Y`（那是給 ToF 座標用的，鏡頭的透視
+  校正已經做完全部的座標轉換）。`serial_link.py`：跟 `heatmap.py` 功能類似但
+  獨立實作的最小序列埠橋接（`find_port()` 偵測邏輯相同，見該函式說明），送
+  `i cam`/`i ir` 切換來源、`e x y`/`e none` 持續推送偵測結果。`__main__.py`：
+  `python -m camera_ball`（在 `script/` 目錄下執行）的 CLI，`--calibrate`
+  進互動式校正（把球放到已知 mm 座標、按 SPACE 記錄），其餘參數見 `--help`。
+  **一次只能有一個程式佔用序列埠**：用鏡頭追蹤時請先關掉 `heatmap.py`（或
+  反之）；目前兩者尚未整合成同一個 GUI。
+- 韌體端的 `BallSource`（`i`/`e` 指令）：`i ir`/`i cam` 切換 `main.cpp` 的全域
+  `ballSource`，`e x y`/`e none` 更新 `camBall`（已是平台座標，不再經過
+  `sensorToPlatform()`）。`loop()` 在算 `present`/`px`/`py` 時依 `ballSource`
+  二選一，之後 PID/運動學/伺服輸出完全共用同一條路徑，不分來源。逾時
+  （`CAMERA_BALL_TIMEOUT_MS`，只在沒收到任何 `e` 指令、不論有沒有偵測到球時
+  計算）沒收到新的 `e` 指令視為 host 斷線，強制球不在，避免卡在最後一次
+  「有球」的狀態。IR 感測器的讀取/估測（`irBall`、DATA 熱圖輸出）在
+  `ballSource` 為鏡頭時仍然照常執行，只是不會被拿去餵 PID——切回 `i ir`
+  可以立即恢復，不需要重新初始化感測器。
 - `test/raw.cpp`：獨立的感測器原始資料測試程式（不屬於主 build）。
 
 ## 開發歷程
@@ -1004,3 +1037,88 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     但覆寫後放行）；`pio run -e esp32` 無警告；`clang-format -i
     -style=file` 排版過四個檔案。**尚未實機驗證**：100~200mm 的距離窗與
     門檻覆寫預設值都只是起始猜測，需要上機依實際安裝高度與彈跳幅度調整。
+- 2026-12-09：新增 host 端鏡頭球位置追蹤（`script/camera_ball/`），跟既有
+  ToF（`lib/BallPositionEstimator`）並存、可用韌體指令切換，依據：使用者有一
+  顆 720p30fps 的 USB 攝影機，用二值化（而非 ToF 的強度區塊）輸出球心，想讓
+  這個當第二種球位置依據。架構決定（先問過使用者）：二值化處理跑在 host 端
+  （Python，而非 ESP32 端），理由是 ESP32 做即時影像處理不現實；兩種來源並
+  存、可切換，而不是整個取代 ToF，所以設計成跟 `Mode` 正交的 `BallSource`
+  開關，兩者共用同一份 `BalanceController`/運動學/伺服輸出。
+  - **先搜尋 dev 機器上實際接了什麼鏡頭**：一開始 `lsusb`/`/dev/video0~3`
+    只看到筆電內建的兩顆鏡頭（ACER HD User Facing 對著臉、Integrated Webcam
+    HD 對著天花板），都不是專案要用的那顆；使用者說「現在正對著黃色的衛生
+    紙包」，用 `ffmpeg`（這台機器沒裝）改用 `python3 + opencv-python-headless`
+    （先裝這個只是為了截圖診斷，正式套件改用非 headless 版）抓畫面比對，
+    確認 `/dev/video2`（Microdia Integrated Webcam HD，VID:PID 0c45:64ab）
+    才是目標鏡頭。接著發現用預設格式（YUYV）開啟只回報 10fps，改用
+    `cv2.CAP_PROP_FOURCC` 設成 MJPG 後實測 60 幀跑 2.00 秒、穩定 30.0 fps，
+    才是使用者說的「720p30fps」。
+  - 韌體（`include/Config.h`、`src/main.cpp`）：新增 `enum BallSource{
+    BALL_SOURCE_IR, BALL_SOURCE_CAMERA}`、全域 `ballSource`（預設 IR）、
+    `camBall`/`camFrameMs`/`camLastMsgMs`。新增兩個指令：`i ir`/`i cam` 切換
+    來源；`e x y`/`e none` 由 host 持續推送偵測結果（已是平台座標 mm，刻意
+    不套用 `sensorToPlatform()` 的旋轉/翻轉——那是 ToF 感測器座標專用的轉
+    換，鏡頭是另一個完全獨立的感測器，透視校正本身已經做完全部座標轉換）。
+    `Config.h` 新增 `CAMERA_BALL_TIMEOUT_MS`（500ms）：太久沒收到任何 `e`
+    指令（不論有沒有球）視為 host 斷線，強制球不在，避免卡在最後一次「有
+    球」的狀態。`loop()` 原本算 `present`/`px`/`py`/`newBallSample`/`measDt`
+    那段改成依 `ballSource` 二選一（IR 走原本的 `sensorToPlatform`+兩層濾
+    波，鏡頭直接用 `camBall`），之後的 PID/`MODE_ORBIT`/`MODE_BOUNCE` 等完
+    全不用改，因為它們本來就只依賴這幾個算好的值，不管來源。IR 感測器讀取
+    仍然照常執行（DATA 熱圖輸出、`irBall` 更新都不受影響），只是切到鏡頭
+    來源時不會被拿去餵 PID，切回 `i ir` 不需要重新初始化。`printStat()`／
+    `STAT_FIELDS` 新增 `ballSource` 欄（32→33，接在 `bdelay3` 後面）。
+  - `script/heatmap.py`：只加了 `STAT_FIELDS` 的 `ball_source`、「02 球位
+    置」卡片新增「來源」這一行、`DemoLink` 補上 `i`/`e` 指令模拟（`i cam`
+    後不再跑自己的球物理模擬，位置直接採用 `e` 指令注入的值，`i ir` 切回
+    時恢復原本的自主球物理），讓既有的 demo 測試與 STAT 解析不會因為少一
+    個欄位而跳脫同步。**沒有**在 `heatmap.py` 裡做鏡頭預覽或控制卡片——
+    鏡頭追蹤是獨立的 `camera_ball` 套件，跟 `heatmap.py` 走不同的序列埠連
+    線，兩者不能同時佔用同一個序列埠，所以目前是兩個獨立工具，沒有整合
+    成單一 GUI。
+  - `script/camera_ball/`（新套件，不 import `heatmap.py`、不依賴 pygame/
+    moderngl，只用 opencv-python + pyserial，避免被 GUI 的重量級依賴拖
+    住）：`tracker.py`（`BallTracker`：開鏡頭、灰階二值化/Otsu、形心偵
+    測）、`calibration.py`（`Calibration`：像素→平台 mm 的 homography，
+    `cv2.findHomography`，校正點的 mm 座標跟 `g`/`t` 指令同一套，盤面中心
+    為原點，這樣鏡頭量到的位置才能直接接上現有 PID）、`serial_link.py`
+    （`FirmwareLink`：跟韌體的最小序列埠橋接，`find_port()` 偵測邏輯抄自
+    `heatmap.py` 但獨立實作，避免耦合）、`__main__.py`（`python -m
+    camera_ball` 的 CLI：`--calibrate` 進互動式校正，把球放到已知 mm 座標、
+    在預覽視窗按 SPACE 記錄，至少 4 點；之後直接開始追蹤並送 `i cam`+持續
+    `e x y`）。`script/requirements.txt` 新增 `opencv-python`（**不是**
+    `opencv-python-headless`——互動校正需要 `cv2.imshow`，headless 版沒有
+    GUI 支援）。`mypy` 遇到 cv2 的 `VideoWriter_fourcc` stub 缺漏（這個版
+    本的 cv2 附完整 `py.typed`/`.pyi`，但該屬性沒宣告在 stub 裡，實際模組
+    裡確實存在），用該行的 `# type: ignore[attr-defined]` 處理，沒有動
+    `mypy.ini`（`ignore_missing_imports` 對「stub 存在但缺一個屬性」沒用，
+    只對「完全沒有 stub」有用，試過會留下無效設定，已還原）。
+  - 驗證：`pio run -e esp32` 無警告；`ruff format`/`ruff check`/`mypy` 全部
+    通過（含新套件）。host 端用合成影像測試二值化＋形心（50 組隨機球位
+    置/大小/雜訊，2 像素誤差內全過）、homography 校正 round-trip（含存
+    檔/讀檔、未校正時正確丟 `RuntimeError`、點數不足正確丟 `ValueError`）；
+    `DemoLink` 的 `i`/`e` 指令與 STAT 組裝跑過一次確認不崩潰、欄位對齊。
+    **真的用這台機器上 `/dev/video2` 的實體鏡頭**跑過 `BallTracker.detect()`
+    與完整的 `run_tracking()` 迴圈（`--dry-run`，含開/關預覽視窗兩種情況各
+    跑數秒），沒有崩潰；但鏡頭在測試過程中被移動了好幾次（一度對著衛生紙
+    包、一度對著天花板），不是固定對著平衡球平台，所以這次只能確認程式碼
+    本身能跑、不會崩潰，**無法確認在實際平台場景下二值化門檻/面積篩選參數
+    的實際效果**，也**完全沒有實機接 ESP32 測試過 `i`/`e` 指令**（這台 dev
+    機器上沒有接開發板）。
+  - **尚待使用者在真實平台上做的事**：(1) 用 `python -m camera_ball
+    --list-devices` 確認鏡頭裝置路徑；(2) 接上 ESP32，跑
+    `python -m camera_ball --calibrate` 做一次互動校正（需要先決定球在二值
+    化畫面裡是「亮」還是「暗」，調整 `--threshold`/`--invert`，預設的 Otsu
+    自動門檻在背景複雜時可能選錯目標——這次合成測試的背景是均勻的，實測
+    平台背景如果不均勻，Otsu 不保證能正確切出球，必要時改用固定
+    `--threshold`）；(3) 確認 `--min-area`/`--max-area`（預設 50~200000 像
+    素平方）符合球在畫面中的實際大小；(4) 確認校正完成後送 `i cam` 能讓
+    `heatmap.py`（或 `s`/STAT）顯示 `ball_source=1` 且位置合理；(5) 一次只
+    能有一個程式接序列埠，鏡頭追蹤跟 `heatmap.py` 監控不能同時開。
+  - 這次編輯 `script/heatmap.py` 與新增 `script/camera_ball/` 時背景 job 的
+    harness 又擋下了 `script/` 下的直接編輯（跟 2026-12-08 那次一樣，只有
+    `script/` 被擋，`src/main.cpp`/`include/Config.h` 沒有），問過使用者後
+    一樣用 worktree 處理：建 worktree、把 main 上當時未提交的四個檔案
+    （`include/Config.h`、`src/main.cpp`、已經在 main 完成的那兩個）複製進
+    去、在 worktree 裡完成 `heatmap.py`/`requirements.txt`/新套件的編輯與
+    驗證、再把全部結果複製回 main、刪除 worktree。
