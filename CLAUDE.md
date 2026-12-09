@@ -1562,3 +1562,45 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
       目標十字跟著繞圈球移動**（這次驗證分成「真實畫面疊圖」與「目標點計
       算邏輯」兩段，沒有同時具備真實平台+即時韌體連線的整合測試環境），上
       機後請用 `q` 指令實際觀察十字會不會正確跟著移動。
+- 2026-12-09（接續）：使用者依指示手動在 `depth_calibration.json` 加上
+  `reference_distance_mm` 後回報「球位置甚至無法傳到 ESP32」且
+  「annotated 顯示？？？？？」，抓到兩個問題：一個是真的 bug（中文字型），
+  一個是同一種校正方式沒對上的狀況第三次發生（分別記在上面兩則：一次是
+  `heatmap.py --camera` 忘記加 `--camera-calibration-method depth`、現在
+  這次原因相同），這次直接把這個易踩的坑修掉而不是再提醒一次。
+  - **bug：cv2.putText() 不支援中文**，畫出來的中文字元全部變問號——用
+    `cv2.putText(img, "偵測到球但未校正位置", ...)` 實際畫一張圖驗證過，
+    確認是 OpenCV 內建 Hershey 字型的限制（不是這次新增的 target 渲染功能
+    造成的，是 `worker.py`/`__main__.py` 原本疊字說明用的中文字串本來就有
+    這個問題，只是先前沒有人在「偵測到球但未校正位置」這個分支卡住過，所
+    以沒被注意到）。把 `worker.py`/`__main__.py` 裡所有會疊在預覽視窗上的
+    文字（`cv2.putText` 的輸入）全部換成英文；終端機的 `print()` 不受這個
+    限制，中文說明維持不變。
+  - **用使用者實際的校正檔＋真實鏡頭直接重現並排除**：先懷疑是
+    `reference_distance_mm` 本身的問題，直接呼叫
+    `DepthCalibration.to_platform_mm()`（球偵測本身的路徑，不是這次新增的
+    `to_pixel()`）測試，`calibrated=True`、換算結果正常，排除這個欄位的嫌
+    疑；再用完整的 `CameraWorker`（`calibration_method="depth"`）對著真實
+    鏡頭連續讀 10 次，`present=True` 穩定、`x_mm/y_mm` 數值合理——確認這個
+    欄位沒有造成任何計算上的問題。「annotated 顯示？？？？？」只會在
+    `det.present and not calibrated` 這個分支出現，代表使用者的即時執行環
+    境裡 `calibrated` 其實是 False，印證了「校正方式沒對上」的推測（多半
+    又是用預設的 points 方式，沒有被實際存在的 depth 校正檔對上）。
+  - **修正（這次的實際改動，不只是請使用者小心）**：`camera_ball/
+    __main__.py` 的 `--calibration-method` 與 `heatmap.py` 的
+    `--camera-calibration-method` 預設值都改成 `None`；兩邊的 `main()` 在
+    使用者沒有明確指定時，依磁碟上實際存在哪個校正檔自動判斷——**只有**
+    depth 校正檔存在、points 校正檔不存在時才自動選 depth，其餘情況（兩者
+    都有/都沒有）維持原本的 points 預設，不去猜使用者比較想用哪一種；自動
+    選擇時會印一行 `>> 未指定 --calibration-method，依現有校正檔自動選
+    擇：...` 讓使用者知道發生了什麼，不是靜默切換。這樣「做過 depth 校正、
+    忘記加旗標」這個已經發生兩次的失誤情境會自動選對，不需要使用者每次都
+    記得這個旗標。
+  - 驗證：`ruff format`/`ruff check`/`mypy` 全部通過（10 個檔案）。用
+    `cv2.putText` 直接畫中文字串確認變問號（重現問題）；把使用者實際的
+    `color.json`/`depth_calibration.json` 複製進來，分別測試
+    `python -m camera_ball --dry-run --no-preview`（不加
+    `--calibration-method`）與 `heatmap.py --camera`（不加
+    `--camera-calibration-method`）：兩邊都印出「自動選擇：depth」，且都
+    **沒有**印「尚未做位置校正」的警告——確認自動判斷正確解決了使用者回報
+    的情境。測試腳本與複製進去的校正檔測完都清掉了，沒有留在 worktree 裡。

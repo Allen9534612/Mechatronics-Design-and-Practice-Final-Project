@@ -204,10 +204,15 @@ class CameraWorker:
                 )
 
             if self.show_preview:
+                # cv2.putText() 的內建字型（Hershey）不支援中文，畫出來會變
+                # 成一串問號，所以這裡（會疊在畫面上的文字）全部用英文，中文
+                # 說明只印在終端機（print()，不受這個限制）。
                 text = (
                     f"present mm=({x_mm:+.1f},{y_mm:+.1f})"
                     if det.present and calibrated
-                    else ("偵測到球但未校正位置" if det.present else "no ball")
+                    else (
+                        "ball detected but not calibrated" if det.present else "no ball"
+                    )
                 )
                 self.trail.push(det)
                 raw_vis = frame.copy()

@@ -2276,9 +2276,10 @@ def main():
     ap.add_argument(
         "--camera-calibration-method",
         choices=["points", "depth"],
-        default="points",
+        default=None,
         help="位置校正方式，需跟事先用 camera_ball --calibrate 做出來的校正檔"
-        "一致（見 camera_ball --help 的 --calibration-method 說明）",
+        "一致（見 camera_ball --help 的 --calibration-method 說明）；不指定"
+        "時依現有的校正檔自動判斷",
     )
     ap.add_argument(
         "--camera-calibration",
@@ -2353,16 +2354,35 @@ def main():
         from camera_ball import depth_calibration as cam_depth_calibration
         from camera_ball.worker import CameraWorker
 
+        camera_calibration_path = (
+            args.camera_calibration or cam_calibration.DEFAULT_PATH
+        )
+        camera_depth_calibration_path = (
+            args.camera_depth_calibration or cam_depth_calibration.DEFAULT_PATH
+        )
+        camera_calibration_method = args.camera_calibration_method
+        if camera_calibration_method is None:
+            # 沒指定時依現有的校正檔自動判斷，邏輯跟 camera_ball --help 的
+            # --calibration-method 一致：只有 depth 校正檔、沒有 points 校正
+            # 檔才選 depth，其餘情況維持 points 這個原本的預設。
+            has_points = os.path.exists(camera_calibration_path)
+            has_depth = os.path.exists(camera_depth_calibration_path)
+            camera_calibration_method = (
+                "depth" if (has_depth and not has_points) else "points"
+            )
+            print(
+                f">> 未指定 --camera-calibration-method，依現有校正檔自動選擇：{camera_calibration_method}"
+            )
+
         camera_worker = CameraWorker(
             args.camera,
             args.camera_width,
             args.camera_height,
             args.camera_fps,
             color_profile_path=args.camera_color_profile or cam_color.DEFAULT_PATH,
-            calibration_method=args.camera_calibration_method,
-            calibration_path=args.camera_calibration or cam_calibration.DEFAULT_PATH,
-            depth_calibration_path=args.camera_depth_calibration
-            or cam_depth_calibration.DEFAULT_PATH,
+            calibration_method=camera_calibration_method,
+            calibration_path=camera_calibration_path,
+            depth_calibration_path=camera_depth_calibration_path,
             show_preview=not args.camera_no_preview,
             trail_seconds=args.camera_trail_seconds,
             disable_autofocus=not args.camera_keep_autofocus,
@@ -2384,7 +2404,7 @@ def main():
             print(
                 "警告：鏡頭尚未做位置校正，請先用 "
                 f"python -m camera_ball --calibrate "
-                f"--calibration-method {args.camera_calibration_method} "
+                f"--calibration-method {camera_calibration_method} "
                 "--dry-run 做一次位置校正"
             )
 

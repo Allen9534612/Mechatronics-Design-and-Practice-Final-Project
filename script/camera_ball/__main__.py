@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 
@@ -119,11 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--calibration-method",
         choices=["points", "depth"],
-        default="points",
-        help="位置校正方式：points=多點透視校正（預設，4~8 點，精確但每點都"
-        "要在平台上量準 x/y 座標）；depth=靠球的視覺大小換算深度（只需 1 "
-        "點，但要垂直架在平台正上方、精確度較差，見 depth_calibration.py 的"
-        "說明）",
+        default=None,
+        help="位置校正方式：points=多點透視校正（4~8 點，精確但每點都要在平"
+        "台上量準 x/y 座標）；depth=靠球的視覺大小換算深度（只需 1 點，但要"
+        "垂直架在平台正上方、精確度較差，見 depth_calibration.py 的說明）；"
+        "不指定時依現有的校正檔自動判斷（兩種都有/都沒有時選 points）",
     )
     p.add_argument(
         "--calibration",
@@ -230,10 +231,10 @@ def run_color_pick(
                 mask, _ = tracker.binarize(frame)
             except RuntimeError:
                 mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-            text = f"hue={tracker.hue} (點擊 raw 視窗取樣，SPACE 確認 ESC 放棄)"
+            text = f"hue={tracker.hue}  click raw to sample  SPACE=confirm ESC=cancel"
         else:
             mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-            text = "尚未取樣，請點擊 raw 視窗裡的球"
+            text = "not sampled yet, click the ball in the raw window"
         det = Detection(present=False)
         _show_views(frame, mask, det, text, trail)
 
@@ -372,7 +373,7 @@ def run_depth_calibration(
                 "SPACE=capture ESC=cancel"
             )
         else:
-            text = "沒有偵測到球，請對準中心"
+            text = "no ball detected, aim at center"
         _show_views(frame, mask, det, text, trail)
         key = cv2.waitKey(1) & 0xFF
         if key == 27:  # ESC
@@ -441,7 +442,10 @@ def run_tracking(
                     mx, my = calib.to_platform_mm(det)
                     text = f"present mm=({mx:+.1f},{my:+.1f}) area={det.area:.0f}"
                 elif det.present:
-                    text = f"present px=({det.px:.0f},{det.py:.0f}) 未校正 area={det.area:.0f}"
+                    text = (
+                        f"present px=({det.px:.0f},{det.py:.0f}) uncalibrated "
+                        f"area={det.area:.0f}"
+                    )
                 else:
                     text = "no ball"
                 _show_views(frame, mask, det, text, trail)
@@ -499,8 +503,21 @@ def main(argv: list[str] | None = None) -> int:
                 print("錯誤：尚未設定目標顏色，無法偵測，結束程式", file=sys.stderr)
                 return 1
 
+        calibration_method = args.calibration_method
+        if calibration_method is None:
+            # 沒指定時依現有的校正檔自動判斷：只有 depth 校正檔、沒有 points
+            # 校正檔，才選 depth（這是明確的訊號，使用者上次做的是深度校
+            # 正）；其餘情況（兩個都有/都沒有）維持 points 這個原本的預設，
+            # 不去猜使用者比較想用哪一種。
+            has_points = os.path.exists(args.calibration)
+            has_depth = os.path.exists(args.depth_calibration)
+            calibration_method = "depth" if (has_depth and not has_points) else "points"
+            print(
+                f">> 未指定 --calibration-method，依現有校正檔自動選擇：{calibration_method}"
+            )
+
         calib: CalibrationLike
-        if args.calibration_method == "depth":
+        if calibration_method == "depth":
             calib = depth_calibration.DepthCalibration.try_load(args.depth_calibration)
             if args.calibrate or not calib.calibrated:
                 depth_result = run_depth_calibration(
