@@ -2267,9 +2267,13 @@ def main():
         help="不要關閉攝影機自動對焦（預設會關閉）",
     )
     ap.add_argument(
-        "--camera-keep-auto-exposure",
+        "--camera-disable-auto-exposure",
         action="store_true",
-        help="不要關閉攝影機自動曝光（預設會關閉）",
+        help="關閉攝影機自動曝光改用固定值（預設保留自動曝光，見 "
+        "camera_ball/tracker.py 的說明；需搭配 --camera-exposure）",
+    )
+    ap.add_argument(
+        "--camera-exposure", type=int, default=None, help="手動曝光值，需搭配上一個選項"
     )
     ap.add_argument(
         "--camera-keep-auto-wb",
@@ -2319,7 +2323,8 @@ def main():
             show_preview=not args.camera_no_preview,
             trail_seconds=args.camera_trail_seconds,
             disable_autofocus=not args.camera_keep_autofocus,
-            disable_auto_exposure=not args.camera_keep_auto_exposure,
+            disable_auto_exposure=args.camera_disable_auto_exposure,
+            exposure=args.camera_exposure,
             disable_auto_wb=not args.camera_keep_auto_wb,
             hue_override=args.camera_hue,
             hue_tolerance_override=args.camera_hue_tolerance,

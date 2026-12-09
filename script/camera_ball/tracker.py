@@ -49,7 +49,7 @@ class BallTracker:
         max_area: float = 200000.0,
         disable_autofocus: bool = True,
         focus: int | None = None,
-        disable_auto_exposure: bool = True,
+        disable_auto_exposure: bool = False,
         exposure: int | None = None,
         disable_auto_wb: bool = True,
     ):
@@ -64,9 +64,15 @@ class BallTracker:
         self.val_min = val_min
         self.min_area = min_area
         self.max_area = max_area
-        # 自動對焦/曝光/白平衡預設關閉：這三個會讓鏡頭在偵測過程中自己調整
-        # 畫面（對焦呼吸、曝光/色溫飄移），對依賴固定色相的二值化是雜訊來源，
-        # 不是訊號。固定追蹤裝置的場景下沒有理由讓它們開著。
+        # 自動對焦/白平衡預設關閉：對焦呼吸、色溫飄移對依賴固定色相的二值化
+        # 是雜訊來源，固定追蹤裝置的場景下沒有理由讓它們開著。自動曝光則
+        # 預設**保留開啟**——實測（這台 dev 機器的 Microdia 鏡頭，靜態場景
+        # 60 幀）自動曝光下色相穩定（std 0.83 度，明度本身在正常調整範圍內
+        # 浮動 std 10.6 不影響色相），但隨便指定一個手動曝光值反而容易選到
+        # 跟目前光源不搭的值把畫面過曝/欠曝到色相完全失真（實測手動曝光值
+        # 150 讓畫面整個死白、飽和度歸零、色相變成沒有意義的 0）——手動曝光
+        # 值沒有通用解，因鏡頭/光源而異，預設讓自動曝光去處理反而更穩。真的
+        # 需要固定曝光時，用 --exposure 指定經過實測的值並自行關閉。
         self.disable_autofocus = disable_autofocus
         self.focus = focus
         self.disable_auto_exposure = disable_auto_exposure

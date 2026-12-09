@@ -116,17 +116,25 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   跟 ToF 完全獨立、可切換的另一種球位置依據），不依賴 pygame/moderngl，只用
   opencv-python + pyserial，避免跟 `heatmap.py` 的重量級 GUI 依賴耦合在一起。
   `tracker.py`：開攝影機（`CAP_PROP_FOURCC` 必須設 MJPG 才能拿到真正 30fps，
-  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、預設關閉自動對焦/曝光
-  /白平衡（`BallTracker` 建構子的 `disable_autofocus`/`disable_auto_exposure`
-  /`disable_auto_wb`，`__main__.py` 的 `--keep-autofocus`/`--keep-auto-
-  exposure`/`--keep-auto-wb` 可個別保留；`--focus`/`--exposure` 可指定手動
-  值）——這三個自動控制會讓畫面亮度/色溫在偵測過程中飄移，對依賴固定色相的
-  二值化是雜訊來源。實測這台 dev 機器的鏡頭：`CAP_PROP_AUTOFOCUS` 不支援
-  （固定焦距鏡頭本來就沒有可關的對焦馬達，`set()` 回傳 False，只印警告不中
-  斷）；`CAP_PROP_AUTO_EXPOSURE` 以 `1`=手動／`3`=光圈優先（自動）的 V4L2
-  整數慣例有效（不是舊版 OpenCV/其他 backend 常見的 `0.25`/`0.75` 浮點慣
-  例，`_apply_manual_controls()` 兩種都試）；`CAP_PROP_AUTO_WB` 也可正常關
-  閉。依色相（hue）+ 飽和度/明度下限二值化（`color.py` 的 `ColorProfile`
+  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、預設關閉自動對焦/白平
+  衡、**保留自動曝光**（`BallTracker` 建構子的 `disable_autofocus`/
+  `disable_auto_exposure`/`disable_auto_wb`，`__main__.py` 的
+  `--keep-autofocus`/`--disable-auto-exposure`/`--keep-auto-wb`；
+  `--focus`/`--exposure` 可指定手動值）。對焦/白平衡預設關閉的理由不變
+  （對焦呼吸、色溫飄移是依賴固定色相二值化的雜訊來源）；**自動曝光原本也
+  預設關閉，這次改成預設保留**——使用者問「如果自動曝光不影響彩度則預設
+  啟用」，實測這台 dev 機器的鏡頭（Microdia，靜態場景，連續 60 幀取中央
+  patch 的 HSV 平均值）：自動曝光下色相 std 僅 0.83 度（幾乎不動，明度本身
+  在合理範圍內浮動 std 10.6 不影響色相），但隨便指定一個手動曝光值（沿用
+  之前在另一顆鏡頭上測過的 150）反而讓畫面整個過曝死白、飽和度歸零、色相
+  變成沒有意義的 0——手動曝光值沒有通用解，因鏡頭/光源而異，自動曝光做得
+  不差時反而比瞎猜的手動值更安全。實測這台 dev 機器的鏡頭：`CAP_PROP_
+  AUTOFOCUS` 不支援（固定焦距鏡頭本來就沒有可關的對焦馬達，`set()` 回傳
+  False，只印警告不中斷）；`CAP_PROP_AUTO_EXPOSURE` 以 `1`=手動／`3`=光圈
+  優先（自動）的 V4L2 整數慣例有效（不是舊版 OpenCV/其他 backend 常見的
+  `0.25`/`0.75` 浮點慣例，`_apply_manual_controls()` 兩種都試）；
+  `CAP_PROP_AUTO_WB` 也可正常關閉。依色相（hue）+ 飽和度/明度下限二值化
+  （`color.py` 的 `ColorProfile`
   設定目標色相，不是單純灰階亮度門檻——實測背景比目標物亮時單純亮度門檻會
   選錯，色相對這種情況更穩健），找最大的合格輪廓用影像矩算形心。`color.py`：色相設定的存檔/讀檔，
   跟下面的幾何校正是分開的兩個檔案（`color.json`/`calibration.json`），換球
@@ -1360,3 +1368,52 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     這個環境裡實測確認）；`CameraWorker` 的顏色/位置校正也還沒真的用一顆
     有特定顏色的球做過（這台機器附近沒有適合的固定顏色球），色相/飽和度
     /明度門檻的實際效果仍待使用者在真實平台場景下用 `--pick-color` 調整。
+- 2026-12-09（接續）：排查「好像會一直開啟 pygame 視窗」、把自動曝光改成
+  預設保留，並整理「單一指令同時看 heatmap + 原始畫面 + 二值化畫面」的步
+  驟——三件事都是使用者在同一則訊息裡提出的。
+  - **排查「一直開啟 pygame 視窗」**：懷疑是視窗重複建立或行程崩潰重啟的
+    迴圈，沒有用猜的，直接在這台機器上背景執行
+    `python heatmap.py --camera /dev/video2`，用 `xwininfo -root -tree`
+    （標準 X11 工具）列出目前所有視窗，3 秒後跟 7 秒後各看一次：兩次都穩
+    定是剛好 4 個視窗——`平衡球平台監控`（heatmap 的 pygame/OpenGL 主視
+    窗）、`camera_ball raw`/`mask`/`annotated`（`CameraWorker` 開的三個 cv2
+    預覽視窗），沒有重複、沒有崩潰重開的跡象。**結論：這不是 bug，是
+    `--camera` 的預期行為**——一個指令會同時開 4 個視窗（1 個 GUI + 3 個
+    鏡頭預覽），只是使用者原本預期只會看到 heatmap 的 GUI 視窗，沒想到
+    `--camera` 會額外多開 3 個，所以感覺上「突然多了好幾個視窗」像是哪裡
+    出錯；其實這正好是使用者後面問的「能一起開啟 heatmap、原始影像、二值
+    化影像的步驟」要的效果，兩個問題答案是同一件事。想只看 GUI 不看鏡頭預
+    覽的話可以加 `--camera-no-preview`。
+  - **自動曝光預設改成保留**：使用者的條件式需求「如果自動曝光不影響彩度
+    則預設啟用」，所以先做實測而不是直接改——在這台機器上對同一顆鏡頭分別
+    用自動曝光（`CAP_PROP_AUTO_EXPOSURE=3`）與手動曝光（`=1` 搭配
+    `CAP_PROP_EXPOSURE=150`，這個值是之前在另一顆鏡頭上測出來的，這次刻意
+    沿用來看「隨便塞一個手動值」的後果）各連續讀 60 幀、取畫面中央
+    80x80 patch 的 HSV 平均值：自動曝光下色相 mean=78.08° std=0.83°（幾乎
+    不動），明度 std=10.6（有正常的自動調整浮動，但不影響色相）；手動曝光
+    150 下畫面整個過曝死白，色相/飽和度/明度變成 0/0/255（完全不能用）。
+    結論完全支持使用者的假設方向：自動曝光對色相的影響遠小於「隨便指定一
+    個沒驗證過的手動值」造成的風險，所以**把預設從關閉改成保留自動曝光**。
+    對焦/白平衡的預設維持不動（使用者只問了曝光，這兩個也還沒有類似的實測
+    支持改變預設）。
+    - `tracker.py`：`BallTracker.__init__` 的 `disable_auto_exposure` 預設
+      值從 `True` 改成 `False`；`worker.py` 的 `CameraWorker` 同步。
+    - `__main__.py` 的 CLI 原本是 `--keep-auto-exposure`（預設關閉、加這個
+      旗標才保留），語意已經反過來，改成 `--disable-auto-exposure`（預設
+      保留、加這個旗標才關閉），新增 `--exposure` 的說明提醒「需搭配
+      `--disable-auto-exposure`、沒有通用值、請先看預覽視窗確認沒有過曝/
+      欠曝」。`heatmap.py` 的 `--camera-keep-auto-exposure` 同步改成
+      `--camera-disable-auto-exposure`，並補上原本沒有串進去的
+      `--camera-exposure`（`CameraWorker`/`BallTracker` 的 `exposure` 參數
+      本來就有，只是 `heatmap.py` 的 CLI 之前沒有對應選項可以設定）。
+    - **這是會讓既有使用者命令稿「失效」的改動**：任何人原本打算用
+      `--keep-auto-exposure`（即使從沒真的下過，只是看過 `--help`）都要改
+      成 `--disable-auto-exposure`，而且意思完全相反（舊的是「保留自動」
+      旗標，新的是「關閉自動」旗標）。因為這兩個指令都還沒正式交付使用、
+      這次 commit 之前也沒有人在用，所以直接改名而不是保留舊旗標當別名。
+  - 驗證：`ruff format`/`ruff check`/`mypy` 全部通過（9 個檔案）。用這台機
+    器上真正的 `/dev/video2` 開 `BallTracker`（預設參數）確認
+    `CAP_PROP_AUTO_EXPOSURE` 讀回 `3.0`（維持自動，不像修正前會被設成
+    `1.0`）、`CAP_PROP_AUTOFOCUS`/`CAP_PROP_AUTO_WB` 的行為不受影響（跟修
+    正前一樣，對焦印警告、白平衡成功關閉）。`heatmap.py --camera` 的 4 視
+    窗現象用 `xwininfo` 驗證過，見上一段。

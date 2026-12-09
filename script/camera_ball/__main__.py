@@ -73,17 +73,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--focus", type=int, default=None, help="手動對焦值（鏡頭/驅動相關，需自行試）"
     )
     p.add_argument(
-        "--keep-auto-exposure",
-        dest="disable_auto_exposure",
-        action="store_false",
-        default=True,
-        help="不要關閉自動曝光（預設會關閉，避免畫面亮度隨時間飄移影響顏色判斷）",
+        "--disable-auto-exposure",
+        action="store_true",
+        default=False,
+        help="關閉自動曝光，改用固定值（預設保留自動曝光——實測對色相穩定"
+        "度影響不大，隨便指定的手動值反而容易過曝/欠曝把色相弄壞，見 "
+        "tracker.py 的說明）",
     )
     p.add_argument(
         "--exposure",
         type=int,
         default=None,
-        help="手動曝光值（鏡頭/驅動相關，需自行試）",
+        help="手動曝光值（需搭配 --disable-auto-exposure，鏡頭/驅動相關、"
+        "沒有通用值，請先用預覽視窗確認畫面沒有過曝/欠曝再使用）",
     )
     p.add_argument(
         "--keep-auto-wb",

@@ -57,7 +57,7 @@ class CameraWorker:
         max_area: float = 200000.0,
         disable_autofocus: bool = True,
         focus: int | None = None,
-        disable_auto_exposure: bool = True,
+        disable_auto_exposure: bool = False,
         exposure: int | None = None,
         disable_auto_wb: bool = True,
         hue_override: int | None = None,
