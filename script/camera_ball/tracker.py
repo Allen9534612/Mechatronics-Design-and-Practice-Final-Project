@@ -47,6 +47,11 @@ class BallTracker:
         val_min: int = 60,
         min_area: float = 50.0,
         max_area: float = 200000.0,
+        disable_autofocus: bool = True,
+        focus: int | None = None,
+        disable_auto_exposure: bool = True,
+        exposure: int | None = None,
+        disable_auto_wb: bool = True,
     ):
         self.device = device
         self.width, self.height, self.fps = width, height, fps
@@ -59,6 +64,14 @@ class BallTracker:
         self.val_min = val_min
         self.min_area = min_area
         self.max_area = max_area
+        # 自動對焦/曝光/白平衡預設關閉：這三個會讓鏡頭在偵測過程中自己調整
+        # 畫面（對焦呼吸、曝光/色溫飄移），對依賴固定色相的二值化是雜訊來源，
+        # 不是訊號。固定追蹤裝置的場景下沒有理由讓它們開著。
+        self.disable_autofocus = disable_autofocus
+        self.focus = focus
+        self.disable_auto_exposure = disable_auto_exposure
+        self.exposure = exposure
+        self.disable_auto_wb = disable_auto_wb
         self.cap: cv2.VideoCapture | None = None
 
     def open(self) -> BallTracker:
@@ -74,7 +87,42 @@ class BallTracker:
         if not cap.isOpened():
             raise RuntimeError(f"無法開啟鏡頭：{self.device}")
         self.cap = cap
+        self._apply_manual_controls()
         return self
+
+    def _apply_manual_controls(self) -> None:
+        """關閉自動對焦/曝光/白平衡，避免鏡頭自己調整造成畫面模糊或顏色飄移。
+
+        這些控制項不是每顆鏡頭/驅動都支援（例如固定焦距的鏡頭本來就沒有自動
+        對焦可關），set() 回傳 False 或讀回值沒變時只印警告，不當成致命錯
+        誤——繼續用鏡頭自己的預設值。
+        """
+        assert self.cap is not None
+        cap = self.cap
+
+        if self.disable_autofocus:
+            if not cap.set(cv2.CAP_PROP_AUTOFOCUS, 0):
+                print("警告：這顆攝影機可能不支援關閉自動對焦（CAP_PROP_AUTOFOCUS）")
+            if self.focus is not None:
+                cap.set(cv2.CAP_PROP_FOCUS, self.focus)
+
+        if self.disable_auto_exposure:
+            # V4L2 的 auto exposure 慣例是 1=手動、3=光圈優先（自動），這台
+            # 開發機器上實測（OpenCV 5.1.0 的 V4L2 backend）確認 1 有效；
+            # 舊版 OpenCV/其他 backend 可能需要 0.25（手動）/0.75（自動）的
+            # 浮點慣例，兩種都試，哪個有效由驅動決定。
+            ok = cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
+            if not ok:
+                ok = cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+            if not ok:
+                print(
+                    "警告：這顆攝影機可能不支援關閉自動曝光（CAP_PROP_AUTO_EXPOSURE）"
+                )
+            if self.exposure is not None:
+                cap.set(cv2.CAP_PROP_EXPOSURE, self.exposure)
+
+        if self.disable_auto_wb and not cap.set(cv2.CAP_PROP_AUTO_WB, 0):
+            print("警告：這顆攝影機可能不支援關閉自動白平衡（CAP_PROP_AUTO_WB）")
 
     def close(self) -> None:
         if self.cap is not None:

@@ -63,6 +63,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--val-min", type=int, default=60, help="明度下限 0~255")
 
     p.add_argument(
+        "--keep-autofocus",
+        dest="disable_autofocus",
+        action="store_false",
+        default=True,
+        help="不要關閉自動對焦（預設會關閉，固定追蹤場景不需要鏡頭自己對焦）",
+    )
+    p.add_argument(
+        "--focus", type=int, default=None, help="手動對焦值（鏡頭/驅動相關，需自行試）"
+    )
+    p.add_argument(
+        "--keep-auto-exposure",
+        dest="disable_auto_exposure",
+        action="store_false",
+        default=True,
+        help="不要關閉自動曝光（預設會關閉，避免畫面亮度隨時間飄移影響顏色判斷）",
+    )
+    p.add_argument(
+        "--exposure",
+        type=int,
+        default=None,
+        help="手動曝光值（鏡頭/驅動相關，需自行試）",
+    )
+    p.add_argument(
+        "--keep-auto-wb",
+        dest="disable_auto_wb",
+        action="store_false",
+        default=True,
+        help="不要關閉自動白平衡（預設會關閉，避免色溫飄移讓色相判斷跟著漂移）",
+    )
+
+    p.add_argument(
         "--min-area", type=float, default=50.0, help="合格輪廓最小面積（像素^2）"
     )
     p.add_argument(
@@ -331,6 +362,11 @@ def main(argv: list[str] | None = None) -> int:
         profile.val_min,
         args.min_area,
         args.max_area,
+        args.disable_autofocus,
+        args.focus,
+        args.disable_auto_exposure,
+        args.exposure,
+        args.disable_auto_wb,
     )
     try:
         tracker.open()

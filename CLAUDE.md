@@ -116,10 +116,19 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   跟 ToF 完全獨立、可切換的另一種球位置依據），不依賴 pygame/moderngl，只用
   opencv-python + pyserial，避免跟 `heatmap.py` 的重量級 GUI 依賴耦合在一起。
   `tracker.py`：開攝影機（`CAP_PROP_FOURCC` 必須設 MJPG 才能拿到真正 30fps，
-  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、依色相（hue）+ 飽和度
-  /明度下限二值化（`color.py` 的 `ColorProfile` 設定目標色相，不是單純灰階
-  亮度門檻——實測背景比目標物亮時單純亮度門檻會選錯，色相對這種情況更穩
-  健），找最大的合格輪廓用影像矩算形心。`color.py`：色相設定的存檔/讀檔，
+  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、預設關閉自動對焦/曝光
+  /白平衡（`BallTracker` 建構子的 `disable_autofocus`/`disable_auto_exposure`
+  /`disable_auto_wb`，`__main__.py` 的 `--keep-autofocus`/`--keep-auto-
+  exposure`/`--keep-auto-wb` 可個別保留；`--focus`/`--exposure` 可指定手動
+  值）——這三個自動控制會讓畫面亮度/色溫在偵測過程中飄移，對依賴固定色相的
+  二值化是雜訊來源。實測這台 dev 機器的鏡頭：`CAP_PROP_AUTOFOCUS` 不支援
+  （固定焦距鏡頭本來就沒有可關的對焦馬達，`set()` 回傳 False，只印警告不中
+  斷）；`CAP_PROP_AUTO_EXPOSURE` 以 `1`=手動／`3`=光圈優先（自動）的 V4L2
+  整數慣例有效（不是舊版 OpenCV/其他 backend 常見的 `0.25`/`0.75` 浮點慣
+  例，`_apply_manual_controls()` 兩種都試）；`CAP_PROP_AUTO_WB` 也可正常關
+  閉。依色相（hue）+ 飽和度/明度下限二值化（`color.py` 的 `ColorProfile`
+  設定目標色相，不是單純灰階亮度門檻——實測背景比目標物亮時單純亮度門檻會
+  選錯，色相對這種情況更穩健），找最大的合格輪廓用影像矩算形心。`color.py`：色相設定的存檔/讀檔，
   跟下面的幾何校正是分開的兩個檔案（`color.json`/`calibration.json`），換球
   顏色或光源不需要重做位置校正、反之亦然。`calibration.py`：像素→平台 mm
   的透視變換（homography，`cv2.findHomography`，至少 4 組對應點），校正點
@@ -1177,3 +1186,47 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     是起始猜測**，上機時請用 `--pick-color` 的即時遮罩預覽確認圈得準不準，
     太鬆（遮罩圈到背景）就調高 `--sat-min`/`--val-min` 或調低
     `--hue-tolerance`，太嚴（球本身被遮罩漏掉一角）就反過來調。
+- 2026-12-09（接續）：`camera_ball` 預設關閉自動對焦/曝光/白平衡，起因是
+  使用者問「能不能把自動對焦和曝光關掉撇除干擾」——這三個自動控制都會讓
+  畫面在偵測過程中自己變動（對焦呼吸、曝光/色溫飄移），對依賴固定色相判斷
+  的二值化來說是雜訊，順便一併處理了白平衡（同樣會讓色相飄移，雖然使用者
+  沒直接問，但屬於同一類問題）。
+  - 這次要做實機測試時發現這台 dev 機器上，先前測試用的 Microdia 外接鏡頭
+    （`/dev/video2`）已經不見了（`lsusb` 裡完全消失），`lsusb` 多了一顆
+    CH340（`/dev/ttyUSB0`）——應該是使用者把外接鏡頭換成接上了 ESP32
+    開發板。改用這台機器上還在的內建鏡頭（`/dev/video0`，ACER HD User
+    Facing）測試這次的自動控制功能，跟 camera_ball 之前的色相/面積測試一
+    樣，選哪顆鏡頭不影響這次改動的邏輯本身（控制項存不存在是鏡頭/驅動的
+    事，不是程式邏輯的事）。
+  - `tracker.py` 的 `BallTracker` 新增建構子參數
+    `disable_autofocus`/`focus`/`disable_auto_exposure`/`exposure`/
+    `disable_auto_wb`（前三個預設 `True`，即預設關閉），新增
+    `_apply_manual_controls()`，在 `open()` 成功後呼叫。每個控制項都是
+    「`set()` 失敗只印警告、不當成致命錯誤」，因為不是每顆鏡頭都支援（例如
+    固定焦距的鏡頭本來就沒有自動對焦可關）。`__main__.py` 新增對應的
+    `--keep-autofocus`/`--keep-auto-exposure`/`--keep-auto-wb`（保留自動，
+    預設不加才是關閉）與 `--focus`/`--exposure`（手動值，鏡頭/驅動相關、
+    沒有通用單位，需要自行試）。
+  - **實測釐清 V4L2 的 auto exposure 語意**（這是這次最容易做錯的地方）：
+    UVC/V4L2 的慣例是整數 `1`=手動、`3`=光圈優先（自動），但 OpenCV 在
+    DirectShow（Windows）或舊版某些 backend 上，歷史上把這個控制映射成浮
+    點數 `0.25`（手動）/`0.75`（自動）。查文件/網路上两種說法都有、互相矛
+    盾，所以沒用猜的，直接在這台機器上實測：讀到鏡頭目前值是 `3.0`，
+    `cap.set(CAP_PROP_AUTO_EXPOSURE, 1)` 成功、讀回 `1.0`；之後
+    `cap.set(..., 0.25)` 回傳 `False`（已經是手動模式，這個浮點值在這個
+    backend 上不被接受）。確認這台機器用的 OpenCV 5.1.0 V4L2 backend 走的
+    是整數慣例。`_apply_manual_controls()` 的寫法是兩種都試（先試 `1`，失
+    敗才試 `0.25`），不只是因為實測結果，也因為沒辦法窮舉所有鏡頭/驅動/
+    OpenCV 版本組合，讓程式碼本身兼顧兩種慣例比只信任這次量到的結果更穩。
+  - 驗證：`ruff format`/`ruff check`/`mypy` 全部通過（7 個檔案）。用這台
+    機器上 `/dev/video0` 的實體鏡頭實測（鏡頭測試完已手動復原成自動模式，
+    不影響使用者原本的視訊通話等用途）：(a) 預設（三個 disable 都
+    `True`）開啟後讀回 `AUTO_EXPOSURE=1.0`、`AUTO_WB=0.0`（兩者都確實被設
+    成手動）、`AUTOFOCUS` 設定失敗並正確印出警告（這顆鏡頭沒有這個控制
+    項，固定焦距）；(b) 個別測試 `disable_auto_exposure=False`/
+    `disable_auto_wb=False` 時，鏡頭原本的自動值（`3.0`/`1.0`）完全不會
+    被改動——第一次測試時忘記在兩次開關之間把鏡頭復原成自動模式，一度誤以
+    為「keep-auto 沒作用」，後來手動把鏡頭設回 auto 再重新開一次
+    `BallTracker` 確認問題出在測試腳本（鏡頭的控制項設定值會跨
+    `VideoCapture` 的開關持續存在，是硬體/驅動層級的狀態，不是
+    `BallTracker` 沒清乾淨），不是程式邏輯錯誤。
