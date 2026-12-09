@@ -144,6 +144,7 @@ BallReading camBall = {false, 0.0f, 0.0f};
 uint32_t camFrameMs = 0;
 uint32_t camLastMsgMs = 0;
 bool servoReady = false;  // PCA9685 是否偵測到。
+bool tofReady = false;    // VL53L7CX 是否偵測到。
 Preferences prefs;
 float lastDistMm = 0.0f;  // 供 STAT 回報。
 // 控制週期的實測值。超過 CONTROL_PERIOD_MS 代表迴圈裡有東西太慢（例如把逆
@@ -558,6 +559,8 @@ void printStatus() {
     loopMaxMs = 0;  // 讀過就重設，方便觀察某個動作造成的尖峰。
     sensorMaxMs = 0;
     Serial.printf("伺服驅動: %s\n", servoReady ? "已連線" : "未偵測到");
+    if (USE_IR_SENSOR)
+        Serial.printf("ToF 感測器: %s\n", tofReady ? "已連線" : "未偵測到");
     Serial.printf(
         "球位置來源: %s\n",
         ballSource == BALL_SOURCE_CAMERA
@@ -1251,8 +1254,14 @@ void setup() {
 
     float realH = toInternalHeight(height);
     if (USE_IR_SENSOR) {
-        irSensor.begin();
+        tofReady = irSensor.begin();
         irSensor.setHeight(realH);
+        if (!tofReady) {
+            Serial.println(
+                "VL53L7CX 未偵測到，紅外線球位置停用，自動切換球位置來源為"
+                "鏡頭（i ir 可切回，但沒有感測器時球位置會一直是「不在」）");
+            ballSource = BALL_SOURCE_CAMERA;
+        }
     }
 
     if (!kinematics.solveSpherical(0, 0, realH, levelModel,

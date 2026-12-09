@@ -2,13 +2,13 @@
 
 IRSensorArray::IRSensorArray() : sensor(&Wire, TOF_LPN_PIN) {}
 
-void IRSensorArray::halt(const char* msg, int status) {
+bool IRSensorArray::fail(const char* msg, int status) {
     Serial.printf("%s (status=%d)\n", msg, status);
-    while (1) delay(10);
+    return false;
 }
 
 void IRSensorArray::changeResolution(int new_size) {
-    if (new_size == current_grid_size) return;
+    if (!ready || new_size == current_grid_size) return;
 
     sensor.vl53l7cx_stop_ranging();
     delay(50);
@@ -26,7 +26,7 @@ void IRSensorArray::changeResolution(int new_size) {
     sensor.vl53l7cx_start_ranging();
 }
 
-void IRSensorArray::begin() {
+bool IRSensorArray::begin() {
     Serial.println("初始化 VL53L7CX 韌體中...");
 
     Wire.begin(TOF_I2C_SDA_PIN, TOF_I2C_SCL_PIN);
@@ -39,32 +39,34 @@ void IRSensorArray::begin() {
     if (bus_status != 0) {
         Serial.printf("在 SDA=GPIO%d / SCL=GPIO%d 找不到 I2C 裝置 0x%02X\n",
                       TOF_I2C_SDA_PIN, TOF_I2C_SCL_PIN, TOF_I2C_ADDRESS);
-        halt("請檢查電源與接線", bus_status);
+        return fail("請檢查電源與接線", bus_status);
     }
 
     Serial.printf("在 SDA=GPIO%d / SCL=GPIO%d 偵測到 I2C 裝置 0x%02X\n",
                   TOF_I2C_SDA_PIN, TOF_I2C_SCL_PIN, TOF_I2C_ADDRESS);
 
     int status = sensor.init_sensor();
-    if (status != 0) halt("找不到感測器或韌體載入失敗", status);
+    if (status != 0) return fail("找不到感測器或韌體載入失敗", status);
     Serial.println("成功找到裝置");
 
     const bool use8x8 = current_grid_size == 8;
     if (sensor.vl53l7cx_set_resolution(use8x8 ? VL53L7CX_RESOLUTION_8X8
                                               : VL53L7CX_RESOLUTION_4X4) != 0)
-        halt("設定解析度失敗", 0);
+        return fail("設定解析度失敗", 0);
     if (sensor.vl53l7cx_set_ranging_frequency_hz(use8x8 ? TOF_FREQ_8X8_HZ
                                                         : TOF_FREQ_4X4_HZ) != 0)
-        halt("設定頻率失敗", 0);
+        return fail("設定頻率失敗", 0);
     if (sensor.vl53l7cx_set_sharpener_percent(TOF_SHARPENER_PERCENT) != 0)
-        halt("設定銳化失敗", 0);
+        return fail("設定銳化失敗", 0);
 
     Serial.printf("模式：預設 %dx%d 解析度，頻率 %dHz\n", current_grid_size,
                   current_grid_size,
                   use8x8 ? TOF_FREQ_8X8_HZ : TOF_FREQ_4X4_HZ);
 
-    if (sensor.vl53l7cx_start_ranging() != 0) halt("開始測量失敗", 0);
+    if (sensor.vl53l7cx_start_ranging() != 0) return fail("開始測量失敗", 0);
     Serial.println("開始測量");
+    ready = true;
+    return true;
 }
 
 void IRSensorArray::setHeight(float heightMm) {
@@ -76,8 +78,9 @@ void IRSensorArray::setHeight(float heightMm) {
 bool IRSensorArray::readData(float grid_strength[MAX_GRID_SIZE][MAX_GRID_SIZE],
                              float grid_dist[MAX_GRID_SIZE][MAX_GRID_SIZE],
                              int& valid_zone_count) {
-    uint8_t ready = 0;
-    if (sensor.vl53l7cx_check_data_ready(&ready) == 0 && ready) {
+    if (!ready) return false;
+    uint8_t dataReady = 0;
+    if (sensor.vl53l7cx_check_data_ready(&dataReady) == 0 && dataReady) {
         if (sensor.vl53l7cx_get_ranging_data(&results) == 0) {
             valid_zone_count = 0;
 

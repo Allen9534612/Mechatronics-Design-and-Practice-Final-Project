@@ -6,8 +6,16 @@
 
 用法：
     python script/heatmap.py [--port COM5] [--demo] [--gpu high]
+    python script/heatmap.py --camera /dev/video2   # 同時啟動鏡頭球位置追蹤
 
-快捷鍵：4/8 解析度、R 自動平衡、L 回水平、/ 輸入指令、F11 全螢幕、Esc 離開。
+快捷鍵：4/8 解析度、R 自動平衡、L 回水平、C 切換鏡頭/紅外線球位置來源
+（需 --camera）、/ 輸入指令、F11 全螢幕、Esc 離開。
+
+--camera 會在背景執行緒開攝影機、用 camera_ball 套件的色相二值化持續偵測球
+位置，但完全不會另外開序列埠——偵測結果只在本機行程內交給這裡唯一的那條
+序列埠連線，C 鍵切換「要不要把偵測結果送給韌體」。顏色/位置校正不在這裡做，
+第一次使用請先單獨執行一次（不占用序列埠）：
+    python -m camera_ball --device /dev/video2 --pick-color --calibrate --dry-run
 """
 
 import argparse
@@ -371,6 +379,20 @@ class SerialLink:
         self.tel.add_log(f"→ {cmd}")
         return True
 
+    def send_quiet(self, cmd):
+        """跟 send() 一樣但不寫進訊息紀錄，給鏡頭的 e 指令這種高頻率
+        （~30Hz）持續送出的指令用，避免洗版；失敗也不記錄，連線狀態本來就
+        有另一個機制在追蹤（_run() 的 tel.status/tel.connected）。"""
+        with self.wlock:
+            if not (self.ser and self.ser.is_open):
+                return False
+            try:
+                self.ser.write((cmd + "\n").encode("utf-8"))
+                self.ser.flush()
+            except serial.SerialException:
+                return False
+        return True
+
     def _run(self):
         tel = self.tel
         while self.running:
@@ -448,6 +470,14 @@ class DemoLink:
 
     def send(self, cmd):
         self.tel.add_log(f"→ {cmd}")
+        return self._process(cmd)
+
+    def send_quiet(self, cmd):
+        """跟 send() 一樣但不寫進訊息紀錄，給鏡頭的 e 指令這種高頻率指令用，
+        避免洗版（見 SerialLink.send_quiet() 的同名方法）。"""
+        return self._process(cmd)
+
+    def _process(self, cmd):
         p = cmd.split()
         try:
             with self.lock:
@@ -1222,14 +1252,25 @@ HINTS = {
 }
 DEFAULT_HINT = (
     "滑鼠移到按鈕或數值上會顯示說明。\n"
-    "4 / 8 解析度　R 自動平衡　L 回水平\n/ 輸入指令　F11 全螢幕　Esc 離開"
+    "4 / 8 解析度　R 自動平衡　L 回水平\n"
+    "C 切換鏡頭/紅外線來源（需 --camera）\n/ 輸入指令　F11 全螢幕　Esc 離開"
 )
 
 
 class App:
     """主視窗：處理輸入事件並繪製整個介面。"""
 
-    def __init__(self, link, tel, size, gpu_info, snapshot=None, frames=0):
+    def __init__(
+        self,
+        link,
+        tel,
+        size,
+        gpu_info,
+        snapshot=None,
+        frames=0,
+        camera=None,
+        camera_rate=30.0,
+    ):
         pygame.init()
         pygame.display.set_caption("平衡球平台監控")
         pygame.display.gl_set_attribute(pygame.GL_MULTISAMPLEBUFFERS, 1)
@@ -1268,6 +1309,15 @@ class App:
         # STAT（只有圓心 tx/ty），所以 GUI 自己依送出的半徑/週期/時間重算，
         # 畫在熱圖上給使用者對照。orbit_t0 為 None 表示還沒送過 q。
         self.orbit_radius, self.orbit_period, self.orbit_t0 = 20.0, 3.0, None
+        # 鏡頭球位置追蹤（CameraWorker，--camera 時才有）：camera_active 是
+        # GUI 本地的「目前是否在送 e 指令」開關（C 鍵切換），跟韌體實際回報
+        # 的 STAT ball_source 是兩回事——這個開關決定要不要送，STAT 的欄位
+        # 是韌體收到後的狀態，兩者正常情況下很快就會一致。camera_last_send
+        # 節流送出頻率，不要超過韌體能處理、也不要洗爆序列埠頻寬。
+        self.camera = camera
+        self.camera_active = False
+        self.camera_min_interval = 1.0 / camera_rate if camera_rate > 0 else 0.0
+        self.camera_last_send = 0.0
 
     # --- 設定值 ---
     def limit(self, key, stat, fallback):
@@ -1386,6 +1436,9 @@ class App:
             self.link.send("r")
         elif k == pygame.K_l:
             self.link.send("l")
+        elif k == pygame.K_c and self.camera is not None:
+            self.camera_active = not self.camera_active
+            self.link.send("i cam" if self.camera_active else "i ir")
         elif k in (pygame.K_SLASH, pygame.K_KP_DIVIDE):
             self.cmd_focus = True
         elif k == pygame.K_F11:
@@ -2087,7 +2140,25 @@ class App:
                 r.text(ln, bx + 14 * s, ly, 12 * s, TEXT if ui.hint else DIM, "tl")
                 ly += 17 * s
 
+    def poll_camera(self):
+        """鏡頭啟用時，依 camera_rate 節流把最新偵測結果送給韌體。送出用
+        send_quiet()（不是 send()）——這個頻率（預設 30Hz）遠高於其他指令，
+        進訊息紀錄只會洗版，連線狀態已經有 tel.status/tel.connected 在追
+        蹤，不需要逐筆記錄。"""
+        if self.camera is None or not self.camera_active:
+            return
+        now = time.time()
+        if now - self.camera_last_send < self.camera_min_interval:
+            return
+        self.camera_last_send = now
+        st = self.camera.snapshot()
+        if st.present:
+            self.link.send_quiet(f"e {st.x_mm:.2f} {st.y_mm:.2f}")
+        else:
+            self.link.send_quiet("e none")
+
     def frame(self):
+        self.poll_camera()
         w, h = pygame.display.get_window_size()
         self.h = h
         if not self.fullscreen:
@@ -2162,6 +2233,49 @@ def main():
     ap.add_argument("--snapshot", help="渲染後存成 PNG 並結束（除錯用）")
     ap.add_argument("--frames", type=int, default=90)
     ap.add_argument("--list-ports", action="store_true")
+
+    ap.add_argument(
+        "--camera",
+        help="同時啟動鏡頭球位置追蹤的攝影機裝置（例如 /dev/video2）；"
+        "顏色/位置校正需先單獨用 camera_ball --dry-run 做過一次",
+    )
+    ap.add_argument("--camera-width", type=int, default=1280)
+    ap.add_argument("--camera-height", type=int, default=720)
+    ap.add_argument("--camera-fps", type=int, default=30)
+    ap.add_argument(
+        "--camera-rate", type=float, default=30.0, help="送 e 指令給韌體的最高頻率 Hz"
+    )
+    ap.add_argument(
+        "--camera-color-profile", default=None, help="預設跟 camera_ball 套件放在一起"
+    )
+    ap.add_argument(
+        "--camera-calibration", default=None, help="預設跟 camera_ball 套件放在一起"
+    )
+    ap.add_argument(
+        "--camera-no-preview",
+        action="store_true",
+        help="不開鏡頭的三個預覽視窗（raw/mask/annotated）",
+    )
+    ap.add_argument("--camera-trail-seconds", type=float, default=2.0)
+    ap.add_argument("--camera-hue", type=int, default=None, help="覆寫顏色設定檔的色相")
+    ap.add_argument("--camera-hue-tolerance", type=int, default=None)
+    ap.add_argument("--camera-sat-min", type=int, default=None)
+    ap.add_argument("--camera-val-min", type=int, default=None)
+    ap.add_argument(
+        "--camera-keep-autofocus",
+        action="store_true",
+        help="不要關閉攝影機自動對焦（預設會關閉）",
+    )
+    ap.add_argument(
+        "--camera-keep-auto-exposure",
+        action="store_true",
+        help="不要關閉攝影機自動曝光（預設會關閉）",
+    )
+    ap.add_argument(
+        "--camera-keep-auto-wb",
+        action="store_true",
+        help="不要關閉攝影機自動白平衡（預設會關閉）",
+    )
     args = ap.parse_args()
 
     if args.list_ports:
@@ -2186,8 +2300,55 @@ def main():
     tel = Telemetry()
     link = DemoLink(tel) if args.demo else SerialLink(tel, args.port, args.baud)
     link.start()
+
+    camera_worker = None
+    if args.camera:
+        # 延遲到真的要用才 import：這個套件需要 opencv，沒有 --camera 時
+        # 不應該因為缺這個依賴就讓整支 heatmap.py 開不起來。
+        from camera_ball import calibration as cam_calibration
+        from camera_ball import color as cam_color
+        from camera_ball.worker import CameraWorker
+
+        camera_worker = CameraWorker(
+            args.camera,
+            args.camera_width,
+            args.camera_height,
+            args.camera_fps,
+            color_profile_path=args.camera_color_profile or cam_color.DEFAULT_PATH,
+            calibration_path=args.camera_calibration or cam_calibration.DEFAULT_PATH,
+            show_preview=not args.camera_no_preview,
+            trail_seconds=args.camera_trail_seconds,
+            disable_autofocus=not args.camera_keep_autofocus,
+            disable_auto_exposure=not args.camera_keep_auto_exposure,
+            disable_auto_wb=not args.camera_keep_auto_wb,
+            hue_override=args.camera_hue,
+            hue_tolerance_override=args.camera_hue_tolerance,
+            sat_min_override=args.camera_sat_min,
+            val_min_override=args.camera_val_min,
+        )
+        camera_worker.start()
+        if camera_worker.tracker.hue is None:
+            print(
+                "警告：鏡頭尚未設定顏色，請先用 "
+                "python -m camera_ball --pick-color --dry-run 做一次顏色校正"
+            )
+        if not camera_worker.calib.calibrated:
+            print(
+                "警告：鏡頭尚未做位置校正，請先用 "
+                "python -m camera_ball --calibrate --dry-run 做一次位置校正"
+            )
+
     try:
-        app = App(link, tel, size, gpu_info, args.snapshot, args.frames)
+        app = App(
+            link,
+            tel,
+            size,
+            gpu_info,
+            args.snapshot,
+            args.frames,
+            camera_worker,
+            args.camera_rate,
+        )
         print(f"OpenGL: {app.gl_renderer}")
         app.run()
     except Exception:
@@ -2200,6 +2361,8 @@ def main():
         raise
     finally:
         link.stop()
+        if camera_worker is not None:
+            camera_worker.stop()
 
 
 if __name__ == "__main__":

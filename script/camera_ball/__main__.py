@@ -20,7 +20,7 @@ import time
 import cv2
 import numpy as np
 
-from . import calibration, color, serial_link
+from . import calibration, color, serial_link, viz
 from .tracker import BallTracker, Detection, list_devices
 
 
@@ -119,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-preview", action="store_true", help="不開預覽視窗（例如沒有螢幕環境）"
     )
     p.add_argument(
+        "--trail-seconds",
+        type=float,
+        default=2.0,
+        help="預覽視窗顯示最近幾秒的球位置軌跡，0=不畫軌跡",
+    )
+    p.add_argument(
         "--no-switch-source",
         dest="switch_source",
         action="store_false",
@@ -133,28 +139,22 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _draw_annotated(frame: np.ndarray, det: Detection, text: str) -> np.ndarray:
-    vis = frame.copy()
-    if det.present:
-        cv2.circle(
-            vis, (int(det.px), int(det.py)), max(int(det.radius), 2), (0, 255, 0), 2
-        )
-        cv2.circle(vis, (int(det.px), int(det.py)), 4, (0, 0, 255), -1)
-    if text:
-        cv2.putText(
-            vis, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2
-        )
-    return vis
+def _show_views(
+    raw: np.ndarray, mask: np.ndarray, det: Detection, text: str, trail: viz.Trail
+) -> None:
+    """同時顯示原始畫面、二值化遮罩、標註球位置後的畫面，三者都疊上最近一段
+    時間的球位置軌跡（見 viz.Trail），方便確認偵測隨時間有沒有跳動/漂移。"""
+    trail.push(det)
+    raw_vis = raw.copy()
+    trail.draw(raw_vis)
+    cv2.imshow("camera_ball raw", raw_vis)
+    cv2.imshow("camera_ball mask", viz.mask_to_bgr_with_trail(mask, trail))
+    cv2.imshow("camera_ball annotated", viz.draw_annotated(raw, det, text, trail))
 
 
-def _show_views(raw: np.ndarray, mask: np.ndarray, det: Detection, text: str) -> None:
-    """同時顯示原始畫面、二值化遮罩、標註球位置後的畫面。"""
-    cv2.imshow("camera_ball raw", raw)
-    cv2.imshow("camera_ball mask", mask)
-    cv2.imshow("camera_ball annotated", _draw_annotated(raw, det, text))
-
-
-def run_color_pick(tracker: BallTracker, out_path: str) -> color.ColorProfile | None:
+def run_color_pick(
+    tracker: BallTracker, out_path: str, trail: viz.Trail
+) -> color.ColorProfile | None:
     """互動選色：在預覽視窗點一下球所在的位置，取樣該點的色相當目標顏色。
 
     即時用剛取樣的顏色重算遮罩讓使用者立刻看到效果，覺得可以再按 SPACE 確認
@@ -196,7 +196,7 @@ def run_color_pick(tracker: BallTracker, out_path: str) -> color.ColorProfile | 
             mask = np.zeros(frame.shape[:2], dtype=np.uint8)
             text = "尚未取樣，請點擊 raw 視窗裡的球"
         det = Detection(present=False)
-        _show_views(frame, mask, det, text)
+        _show_views(frame, mask, det, text, trail)
 
         key = cv2.waitKey(1) & 0xFF
         if key == 27:  # ESC
@@ -213,7 +213,7 @@ def run_color_pick(tracker: BallTracker, out_path: str) -> color.ColorProfile | 
 
 
 def run_calibration(
-    tracker: BallTracker, out_path: str
+    tracker: BallTracker, out_path: str, trail: viz.Trail
 ) -> calibration.Calibration | None:
     """互動式校正：依序把球放到已知的平台座標上，按 SPACE 記錄對應的像素座標。
 
@@ -256,7 +256,7 @@ def run_calibration(
                 continue
             det, mask = tracker.detect(frame)
             text = f"target mm=({mx:.1f},{my:.1f})  SPACE=capture  ESC=skip"
-            _show_views(frame, mask, det, text)
+            _show_views(frame, mask, det, text, trail)
             key = cv2.waitKey(1) & 0xFF
             if key == 27:  # ESC
                 break
@@ -287,6 +287,7 @@ def run_tracking(
     calib: calibration.Calibration,
     link: serial_link.FirmwareLink | None,
     args: argparse.Namespace,
+    trail: viz.Trail,
 ) -> None:
     if link is not None and args.switch_source:
         link.set_source(camera=True)
@@ -328,7 +329,7 @@ def run_tracking(
                     text = f"present px=({det.px:.0f},{det.py:.0f}) 未校正 area={det.area:.0f}"
                 else:
                     text = "no ball"
-                _show_views(frame, mask, det, text)
+                _show_views(frame, mask, det, text, trail)
                 if cv2.waitKey(1) & 0xFF == 27:
                     break
     except KeyboardInterrupt:
@@ -374,17 +375,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"錯誤：{e}", file=sys.stderr)
         return 1
 
+    trail = viz.Trail(args.trail_seconds)
     link: serial_link.FirmwareLink | None = None
     try:
         if args.pick_color or not profile.is_set:
-            picked = run_color_pick(tracker, args.color_profile)
+            picked = run_color_pick(tracker, args.color_profile, trail)
             if picked is None and not profile.is_set:
                 print("錯誤：尚未設定目標顏色，無法偵測，結束程式", file=sys.stderr)
                 return 1
 
         calib = calibration.Calibration.try_load(args.calibration)
         if args.calibrate or not calib.calibrated:
-            result = run_calibration(tracker, args.calibration)
+            result = run_calibration(tracker, args.calibration, trail)
             if result is not None:
                 calib = result
         if not calib.calibrated:
@@ -397,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"錯誤：{e}", file=sys.stderr)
                 return 1
 
-        run_tracking(tracker, calib, link, args)
+        run_tracking(tracker, calib, link, args, trail)
     finally:
         tracker.close()
         cv2.destroyAllWindows()

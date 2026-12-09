@@ -75,7 +75,7 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   `RANGE_SCAN_*`）。
 - `include/Config.h`：**全專案唯一的設定來源**（I2C 腳位：VL53L7CX 用 `Wire` SDA=22/SCL=21、PCA9685 用獨立的 `Wire1` SDA=18/SCL=19；VL53L7CX 參數與篩選門檻、感測器座標旋轉/翻轉、PCA9685 與伺服脈寬、伺服校正 `SERVO_CAL_DEFAULT`、平台機構尺寸、`MAX_TILT_DEG`、PID 預設增益等）。`src/main.cpp` 與所有 `lib/*` 都 include 它，不要在其他檔案重複定義常數。
 - 資料流（`src/main.cpp` 的 `loop()`，`CONTROL_PERIOD_MS` 週期）：
-  1. `lib/IRSensorArray`：透過 I2C 驅動 VL53L7CX，`readData()` 取得 4x4/8x8 的 `grid_strength`、`grid_dist`（無效區域為 0）與有效區域數；`changeResolution(4|8)` 切換解析度。
+  1. `lib/IRSensorArray`：透過 I2C 驅動 VL53L7CX，`readData()` 取得 4x4/8x8 的 `grid_strength`、`grid_dist`（無效區域為 0）與有效區域數；`changeResolution(4|8)` 切換解析度。`begin()` 回傳是否成功（`ready` 成員同步反映），**找不到裝置時只印訊息、不會卡住**（`fail()` 取代了原本會無限迴圈的 `halt()`——`main.cpp` 的 `tofReady` 為 false 時 `readData()`/`changeResolution()` 都是安全的 no-op，`setup()` 會自動把 `ballSource` 切到鏡頭）。
   2. `lib/BallPositionEstimator`：`estimate()` 回傳 `BallEstimate{valid, gridX, gridY, distMm, xMm, yMm}`。透過壓克力板量測時板子是鏡面、距離不可靠，所以改用「訊號強度區塊」：強度取 log10 → 去除單點鏡面尖峰（比 8 鄰居中位數高 `SPIKE_JUMP`）→ 背景取最低 1/8 的強度，門檻 = max(背景 + `RISE`, `MIN_PEAK`) → 取最大的 4 連通區塊（至少 `MIN_ZONES` 個區域）→ 強度加權重心；距離取區塊內加權平均。8x8 與 4x4 各一組參數（`Config.h` 的 `BALL_*_8X8/_4X4`）。`gridToMm()` 依 `TOF_FOV_DEG`（60°）與距離把格點換算成 mm，原點在感測器視野中心（+x 向右、+y 向下）。
   3. `main.cpp` 的 `sensorToPlatform()`：套用 `SENSOR_ROTATION_DEG` / `SENSOR_FLIP_X/Y`，轉成平台座標（mm）。
   4. `lib/BalanceController`：PID，**輸入 mm（與目標點的誤差）、輸出傾角度數**；kp=度/mm、ki=度/(mm·s)、kd=度/(mm/s)；輸出 `theta`（傾角）與 `phi`（往下傾的方向）。
@@ -144,8 +144,34 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   記錄），兩者都沒做過時會在啟動時自動觸發；追蹤與兩種校正期間都同時開三個
   預覽視窗（`camera_ball raw`/`mask`/`annotated`：原始畫面、二值化後的遮
   罩、標註出算出的球位置），方便確認偵測對不對。其餘參數見 `--help`。
-  **一次只能有一個程式佔用序列埠**：用鏡頭追蹤時請先關掉 `heatmap.py`（或
-  反之）；目前兩者尚未整合成同一個 GUI。
+  **獨立執行時一次只能有一個程式佔用序列埠**（見下方 `heatmap.py --camera`
+  的整合方式，避免這個限制）。`viz.py` 的 `Trail` 類別：記錄最近
+  `trail_seconds` 秒內偵測到的像素位置，`draw()` 把軌跡畫成漸層線段（愈新愈
+  粗愈偏綠、愈舊愈細愈偏藍），同時疊在 raw/mask/annotated 三個視窗上，不是
+  只標當下一個點——這是因為單看當下一幀的圈很難判斷偵測隨時間有沒有跳動
+  /漂移，軌跡能直接看出這件事。`worker.py` 的 `CameraWorker`：背景執行緒版
+  的追蹤迴圈，見下面 `heatmap.py --camera` 的整合說明。
+- `script/heatmap.py --camera <裝置>`：單一指令同時啟動 GUI 監控與鏡頭球位置
+  追蹤，解決「`camera_ball` 獨立執行時會跟 `heatmap.py` 搶序列埠」的限制
+  ——做法是把兩者合併成同一個 Python 行程：`CameraWorker`（`worker.py`）在
+  背景執行緒跑鏡頭擷取/偵測（可選即時預覽，使用上面的 `Trail`），只把結果
+  寫進執行緒安全的 `CameraState`，**完全不開自己的序列埠**；真正送
+  `e x y`/`e none` 給韌體的是 `App.poll_camera()`，透過 `heatmap.py` 原本
+  就有的那條 `SerialLink`，所以整個行程從頭到尾只有一條序列埠連線。`C` 鍵
+  切換 `App.camera_active`（本地開關，決定要不要送）並送 `i cam`/`i ir`；
+  `poll_camera()` 依 `--camera-rate`（預設 30Hz）節流，用新增的
+  `SerialLink.send_quiet()`/`DemoLink.send_quiet()`（跳過訊息紀錄，一般
+  `send()` 每次都寫 log，30Hz 會洗版）送出。顏色/位置校正不在這裡做，第一
+  次使用請先單獨跑一次
+  `python -m camera_ball --pick-color --calibrate --dry-run`
+  （`--dry-run` 不開序列埠，可以跟 `heatmap.py` 同時執行）。`--demo
+  --camera` 也支援（`DemoLink` 的 `i`/`e` 處理本來就有，見更早的開發歷程），
+  可以在沒有 ESP32 時只測鏡頭+GUI 的接線。已知限制：cv2 的視窗（Qt
+  backend）在背景執行緒建立，行程結束時偶爾會印
+  `QObject::killTimer: Timers cannot be stopped from another thread`
+  的警告——實測不影響功能（純 cosmetic，猜測是 Qt 全域狀態在直譯器關閉時的
+  清理時機問題，不是視窗銷毀順序造成的，因為已經把 `cv2.destroyWindow()`
+  移到建立視窗的同一個執行緒呼叫過，警告仍然出現）。
 - 韌體端的 `BallSource`（`i`/`e` 指令）：`i ir`/`i cam` 切換 `main.cpp` 的全域
   `ballSource`，`e x y`/`e none` 更新 `camBall`（已是平台座標，不再經過
   `sensorToPlatform()`）。`loop()` 在算 `present`/`px`/`py` 時依 `ballSource`
@@ -154,7 +180,9 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   計算）沒收到新的 `e` 指令視為 host 斷線，強制球不在，避免卡在最後一次
   「有球」的狀態。IR 感測器的讀取/估測（`irBall`、DATA 熱圖輸出）在
   `ballSource` 為鏡頭時仍然照常執行，只是不會被拿去餵 PID——切回 `i ir`
-  可以立即恢復，不需要重新初始化感測器。
+  可以立即恢復，不需要重新初始化感測器。`setup()` 找不到 VL53L7CX 時
+  （`tofReady = false`）會自動把 `ballSource` 設成鏡頭，因為 IR 來源在沒有
+  感測器時只會永遠回報「球不在」，沒有理由還留在那個來源。
 - `test/raw.cpp`：獨立的感測器原始資料測試程式（不屬於主 build）。
 
 ## 開發歷程
@@ -1230,3 +1258,105 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     `BallTracker` 確認問題出在測試腳本（鏡頭的控制項設定值會跨
     `VideoCapture` 的開關持續存在，是硬體/驅動層級的狀態，不是
     `BallTracker` 沒清乾淨），不是程式邏輯錯誤。
+- 2026-12-09（接續）：把 `camera_ball` 整合進 `heatmap.py`（單一指令同時啟動
+  鏡頭追蹤與 GUI 監控），軌跡隨時間渲染在預覽畫面上，並修掉一個讓這次整合
+  測試完全卡住的既有問題（VL53L7CX 不存在時開機無限迴圈）。三件事都是使用
+  者在同一次對話裡提出的需求/發現，放在一起記錄。
+  - **架構決定（先問過使用者）**：`heatmap.py` 跟 `camera_ball` 不能同時
+    各開一條序列埠連線，所以「整合成同一指令」選擇合併成同一個 Python 行
+    程，而不是另外寫 launcher 同時起兩個行程——後者仍然要處理序列埠共享，
+    等於沒解決問題，只是換了個地方卡住。
+  - 新增 `script/camera_ball/viz.py`：`Trail` 類別記錄最近 N 秒的偵測像素
+    位置，`draw()` 畫成漸層軌跡（舊藍新綠），同時疊在 raw/mask/annotated
+    三個預覽視窗——這是對使用者原問題「追蹤目標點能不能隨時間渲染在二值化
+    /原始影像上」的回答：答案是軌跡（trail），不是只在當下一幀畫一個點。
+    `__main__.py` 原本各自實作的 `_draw_annotated()` 改成呼叫 `viz` 共用，
+    新增 `--trail-seconds`（預設 2 秒，0 關閉）。
+  - 新增 `script/camera_ball/worker.py`：`CameraWorker` 是背景執行緒版的追
+    蹤迴圈，**刻意不開序列埠**，只把偵測結果（含是否完成顏色/位置校正）寫
+    進執行緒安全的 `CameraState`，由呼叫端（`heatmap.py`）決定要不要送指
+    令。除錯時發現一個執行緒安全問題：`cv2.destroyWindow()` 一開始放在
+    `stop()`（呼叫端執行緒）裡，但視窗是在 `CameraWorker` 自己的背景執行
+    緒用 `cv2.imshow()` 建立的，cv2 的 Qt backend 不是執行緒安全的視窗物
+    件，跨執行緒呼叫 `destroyWindow()` 會印 `QObject::killTimer: Timers
+    cannot be stopped from another thread` 警告；改成把視窗清理移進
+    `_run()` 自己的 `finally` 區塊（跟建立視窗同一個執行緒），警告仍然在
+    行程結束時出現，判斷是 Qt 全域狀態在直譯器關閉時的清理時機問題（跟視
+    窗銷毀順序無關），實測不影響功能（程式正常跑完、退出碼 0），記錄下來
+    當已知的 cosmetic 限制。
+  - `heatmap.py` 新增 `--camera <裝置>`：`App` 新增 `camera`/`camera_active`
+    （`C` 鍵切換，送 `i cam`/`i ir`）/`camera_min_interval`，新增
+    `poll_camera()` 在每幀節流把 `CameraWorker.snapshot()` 的結果送給韌體。
+    發現送出頻率（預設 30Hz）跟其他指令（使用者操作觸發、很少）量級差三個
+    數量級以上，若沿用 `SerialLink.send()`（每次都寫一行進訊息紀錄）畫面
+    會被洗版，所以新增 `send_quiet()`（`SerialLink`/`DemoLink` 都加，給
+    `DemoLink` 加時把原本 `send()` 開頭就寫 log 的邏輯拆成 `_process()` +
+    外層的 log，`send()`/`send_quiet()` 共用 `_process()`）。`main()` 延遲
+    `import camera_ball.*`（只在 `--camera` 有值時才 import），沒用這個功
+    能的人不會被迫裝 opencv。
+    - **抓到一個 bug（送出前的 review 發現，未上線）**：`if not
+      camera_worker.tracker.hue:` 用真假值判斷「顏色是否已設定」，但
+      `hue=0` 是合法色相（偏紅），`not 0` 為真，會誤判成「尚未設定顏色」
+      而印警告。改成 `is None` 判斷。這提醒之後任何「用 0 當合法值的可選
+      參數」都要留意同樣的陷阱。
+  - **實機驗證過程中發現的既有問題**：這次首次用這台 dev 機器同時接上
+    ESP32（CH340，`/dev/ttyUSB0`）與鏡頭（Microdia，`/dev/video2`）做真正
+    的端對端測試，但序列埠完全沒有任何輸出（`?`／STAT 都收不到）。排查過
+    程：先懷疑 DTR/RTS 重置時序（之前的記錄也遇過類似問題），用
+    `esptool.py ... chip_id` 確認韌體本身沒問題、也能正常重置；用
+    `pyserial` 手動脈衝 RTS（`rts=True→False→True`，結束於 `rts=True`）結
+    果還是沒輸出——後來意識到這組脈衝結束在 `rts=True`，如果這個電路是
+    `RTS=True → EN 低電位（重置）` 的映射，等於讓板子停在重置狀態；改成
+    結束於 `rts=False`（先 `dtr=False` 再開埠避免 open 本身造成的 glitch，
+    然後 `rts=True→False`）後，開機訊息正常出現：
+    `初始化 VL53L7CX 韌體中...` → `在 SDA=GPIO22 / SCL=GPIO21 找不到 I2C
+    裝置 0x29` → `請檢查電源與接線 (status=2)`，之後就沒有任何輸出了——
+    印證了 `IRSensorArray::halt()`（2026-10-22 就記錄過的已知問題：「開機
+    卡死，需靠接線檢查」）的影響範圍比原本以為的更嚴重：不只是「開機卡
+    死」，是**整條 `setup()` 永遠走不到 `loop()`，序列埠從此什麼指令都不
+    會回應**，包含這次新增的 `i`/`e` 指令——這代表沒接 ToF 感測器時韌體端
+    的 `BallSource`/鏡頭功能完全沒有切入點可以測試，但使用者這次明確表示
+    不想重新接上 ToF（只想用鏡頭）。
+  - **修正**：使用者的指示是「不要移除邏輯、找不到時忽略或轉成偵測鏡
+    頭」，所以把 `halt()`（印訊息後 `while(1)` 卡住）改成 `fail()`（印訊
+    息後回傳 `false`，不卡住）；`IRSensorArray::begin()` 回傳型別從 `void`
+    改成 `bool`，新增 `ready` 成員，`changeResolution()`/`readData()` 在
+    `!ready` 時是安全的 no-op（不會去碰還沒初始化成功的 `sensor` 物件）；
+    `main.cpp` 新增 `tofReady`，`setup()` 抓到 `irSensor.begin()` 回傳
+    false 時印警告並**自動把 `ballSource` 設成鏡頭**（對應使用者說的「轉
+    成偵測鏡頭」）——IR 來源在沒有感測器時只會永遠回報「球不在」，沒有理
+    由還留在那個來源；`printStatus()`（`s` 指令）新增一行 ToF 連線狀態，
+    跟既有的伺服驅動狀態同樣風格。改的過程中發現一個命名陷阱：
+    `readData()` 裡原本有個同名的區域變數
+    `uint8_t ready`（VL53L7CX 的「這一幀資料準備好了嗎」，跟新增的成員
+    `ready`（感測器整體是否初始化成功）完全是兩回事），會互相遮蔽，改名成
+    `dataReady` 才消除混淆，而不是直接讓新成員跟舊的區域變數同名。
+  - 驗證：`pio run -e esp32` 無警告；`ruff format`/`ruff check`/`mypy`
+    全部通過（9 個檔案）；`clang-format -i -style=file` 排版過
+    `main.cpp`/`IRSensorArray.h`/`.cpp`。**這次把修正過的韌體實際燒進這台
+    ESP32**（`pio run -e esp32 -t upload --upload-port /dev/ttyUSB0`），用
+    這台機器上真正的鏡頭（`/dev/video2`）與真正的開發板做了完整的端對端
+    測試（不是 mock，不是 `--demo`）：
+    1. 板子在沒有 ToF 感測器的情況下正常開機，持續輸出 STAT（確認卡死問
+       題解除），STAT 的 `ballSource` 欄位開機就是 `1`（確認自動切到鏡
+       頭）。
+    2. 用 `heatmap.py` 的真正 `SerialLink` 連上這塊板子、真正的
+       `CameraWorker` 開這顆鏡頭，模擬按下 `C` 鍵：韌體 STAT 回報
+       `ball_source=1`、`present=0`（鏡頭目前視野內沒有符合設定色相的物
+       體，正確送出 `e none`）；再按一次 `C`：韌體 STAT 回報
+       `ball_source=0`，確認切回紅外線來源。
+    3. `viz.Trail` 的軌跡渲染用合成的移動球位置驗證（這台機器上的鏡頭當
+       下對著過曝的白牆，沒有合適的真實移動目標可以直接用鏡頭驗證軌跡視
+       覺效果），確認 raw/mask/annotated 三個畫面都正確疊上舊藍到新綠的
+       漸層軌跡線段。
+    4. `--demo --camera` 組合（真鏡頭 + 模擬韌體）另外驗證過一輪，確認
+       `DemoLink` 的 `send_quiet()`/`ball_source` 模擬與真實 `SerialLink`
+       路徑行為一致。
+  - **尚待確認**：這次修正後的韌體（含 `BallSource`/`tofReady`/ToF 卡死修
+    正）已經是目前燒在這塊 ESP32 上、也是這次 commit 會收錄的版本，但
+    **真正接上 VL53L7CX 之後**（ToF 感測器仍在、只是這次測試時沒接著）的
+    行為尚未在本次重新驗證（原本的 ToF 功能、4x4/8x8 偵測等邏輯完全沒有
+    被這次改動碰到，理論上不受影響，但這台板子這次全程沒接 ToF，無法在
+    這個環境裡實測確認）；`CameraWorker` 的顏色/位置校正也還沒真的用一顆
+    有特定顏色的球做過（這台機器附近沒有適合的固定顏色球），色相/飽和度
+    /明度門檻的實際效果仍待使用者在真實平台場景下用 `--pick-color` 調整。
