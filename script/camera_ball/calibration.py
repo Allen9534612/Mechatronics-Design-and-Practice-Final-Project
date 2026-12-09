@@ -45,6 +45,16 @@ class Calibration:
         out = cv2.perspectiveTransform(pt, self.h)
         return float(out[0, 0, 0]), float(out[0, 0, 1])
 
+    def to_pixel(self, x_mm: float, y_mm: float) -> tuple[float, float]:
+        """`to_platform_mm()` 的反方向：平台 mm 換算回像素座標，給預覽視窗畫
+        目標點（PID 的固定目標、繞圈的瞬時目標）用——這兩個都只是理論座標，
+        沒有實際偵測到的物件，不會經過 `to_platform_mm()` 那條路徑。"""
+        if self.h is None:
+            raise RuntimeError("尚未校正，請先執行 --calibrate 或指定校正檔")
+        pt = np.array([[[x_mm, y_mm]]], dtype=np.float64)
+        out = cv2.perspectiveTransform(pt, np.linalg.inv(self.h))
+        return float(out[0, 0, 0]), float(out[0, 0, 1])
+
     @classmethod
     def from_points(
         cls,

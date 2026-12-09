@@ -156,7 +156,14 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   40mm 標準乒乓球）量不準也會線性反映到誤差上；x/y 方向的翻轉/旋轉
   （`flip_x`/`flip_y`/`rotation_deg`）要上機移動球確認，不是校正過程自動
   推出來的，跟 ToF 的 `SENSOR_ROTATION_DEG`/`SENSOR_FLIP_X/Y` 是類似的事後
-  校正手段。`serial_link.py`：跟 `heatmap.py` 功能
+  校正手段。`Calibration`/`DepthCalibration` 都另外實作 `to_pixel(x_mm,
+  y_mm)`（`to_platform_mm()` 的反方向），給畫面上標註「理論座標」（PID 的
+  固定目標、繞圈的瞬時目標，不是偵測到的球）用——這類點沒有實際偵測到的物
+  件可以量視覺直徑反推深度，`DepthCalibration.to_pixel()` 改用校正當下記錄
+  的 `reference_distance_mm` 當深度基準，假設目標點跟校正用的球一樣躺在平
+  台表面；這個欄位是後來加的，舊版（這之前）存的 depth 校正檔沒有這個值，
+  `to_pixel()` 會丟例外要求重新校正，`to_platform_mm()`（球偵測本身用的）
+  不受影響。`serial_link.py`：跟 `heatmap.py` 功能
   類似但獨立實作的最小序列埠橋接（`find_port()` 偵測邏輯相同，見該函式說
   明），送 `i cam`/`i ir` 切換來源、`e x y`/`e none` 持續推送偵測結果。
   `__main__.py`：`python -m camera_ball`（在 `script/` 目錄下執行）的 CLI，
@@ -192,7 +199,16 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   `QObject::killTimer: Timers cannot be stopped from another thread`
   的警告——實測不影響功能（純 cosmetic，猜測是 Qt 全域狀態在直譯器關閉時的
   清理時機問題，不是視窗銷毀順序造成的，因為已經把 `cv2.destroyWindow()`
-  移到建立視窗的同一個執行緒呼叫過，警告仍然出現）。
+  移到建立視窗的同一個執行緒呼叫過，警告仍然出現）。`App.update_camera_
+  target()`（`poll_camera()` 每幀呼叫）算出目前的目標點（平台 mm）——
+  `MODE_BALL` 是固定的 `(tx, ty)`，`MODE_ORBIT` 是會隨 STAT 的
+  `orbit_angle`/`orbit_settling` 移動的瞬時點，邏輯跟 `center()` 畫 ToF 熱
+  圖目標十字的既有程式碼共用（只是不必換算成格點座標），算完呼叫
+  `CameraWorker.set_target()`；worker 的預覽迴圈用 `calib.to_pixel()`（見
+  上面 camera_ball 的說明）換算回像素座標，畫在 `camera_ball annotated`
+  視窗（只有這個視窗，不包含 raw/mask，跟球的軌跡/偵測圈分開顯示）。不受
+  `camera_active` 影響——即使目前是 IR 來源在驅動 PID，目標點本身跟來源
+  無關，鏡頭預覽照樣可以疊出來對照。
 - 韌體端的 `BallSource`（`i`/`e` 指令）：`i ir`/`i cam` 切換 `main.cpp` 的全域
   `ballSource`，`e x y`/`e none` 更新 `camBall`（已是平台座標，不再經過
   `sensorToPlatform()`）。`loop()` 在算 `present`/`px`/`py` 時依 `ballSource`
@@ -1480,3 +1496,69 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     後的實際換算準確度、x/y 方向是否符合平台慣例，都還沒有實機數據，需要
     使用者在真實平台上用 `--calibrate --calibration-method depth` 跑一次
     並移動球確認方向。
+- 2026-12-09（接續）：使用者在真實平台上完成了深度校正（`depth_calibration.
+  json` 真的有數值了）並回報「有球位置了，馬達也能動，為什麼平台無法自動平
+  衡」，兩輪即時診斷 + 一個功能需求，記錄如下。
+  - **診斷 1：為什麼按了 R 之前都不會動**——在使用者的 `heatmap.py --camera`
+    行程還沒啟動的空檔，直接連上 `/dev/ttyUSB0` 送 `s` 指令讀目前狀態，發現
+    `模式: 指定傾角`（`MODE_TILT`）——開機預設就是這個模式（`Config.h` 的
+    `AUTO_BALANCE_AT_BOOT=false`），而 `loop()` 的 PID 區塊開頭就是
+    `if (mode != MODE_BALL && mode != MODE_ORBIT) return;`，不管球位置或馬
+    達好不好用，不在這兩個模式就整段跳過。這不是這次改動造成的問題，是
+    一直都存在的既有設計（CLAUDE.md 很早就記過「開機後維持水平、不自動平衡」
+    這件事），只是使用者這次才第一次被這個狀態卡住。解法是按 R（或送 `r`
+    指令）進入 `MODE_BALL`。
+  - **診斷 2：按了 R、來源也切鏡頭了，為什麼還是「無球」**——使用者確認
+    模式/來源都對了，但「偵測」顯示無球。這次沒有連序列埠（`heatmap.py` 正
+    在跑，不搶它的埠），改用 `xwininfo`/`mss` 截圖看鏡頭的 `annotated` 視
+    窗，確認球有被穩定偵測到（綠圈+紅點），所以問題不在色相/二值化。直接去
+    看 `script/camera_ball/` 目錄下的校正檔：`depth_calibration.json` 存
+    在且有真實數值，但 `calibration.json`（多點校正）不存在；而當時執行的
+    指令是 `heatmap.py --camera /dev/video2`，**沒有加
+    `--camera-calibration-method depth`**，預設值 `points` 對應的校正檔
+    不存在，所以 `CameraWorker.calib.calibrated` 為 False，偵測到球也不會
+    算出平台座標，一路送 `e none`。解法是重開
+    `heatmap.py --camera /dev/video2 --camera-calibration-method depth`。
+    這兩輪診斷都是直接讀系統當下的實際狀態（序列埠 STAT、磁碟上的校正檔、
+    即時螢幕截圖）找到的，沒有用猜的。
+  - **新功能**：使用者接著問「讓 q 模式可以使用相機座標發送指令」，追問後
+    確認只是要確認/測試（q 模式的球位置來源跟 MODE_BALL 共用
+    `loop()` 裡同一段 `present`/`px`/`py` 計算，程式碼本身不分來源，理論上
+    已經能用鏡頭座標跑；沒有因此另外改韌體），真正要做的是「渲染目標點
+    （自動平衡的定點、繞圈隨時移動的點）在 annotated 畫面」。
+    - 新增 `Calibration.to_pixel(x_mm, y_mm)` 與
+      `DepthCalibration.to_pixel(x_mm, y_mm)`——`to_platform_mm()` 的反方
+      向，專門給「理論座標」（PID 目標、繞圈瞬時目標，不是偵測到的球）換
+      算回像素位置。`DepthCalibration` 沒辦法像偵測球那樣用視覺直徑反推深
+      度（目標點不是真的物體，沒有直徑），改用校正當下記錄的那個距離
+      （新增 `reference_distance_mm` 欄位）當深度基準，假設目標點跟校正
+      用的球一樣躺在平台表面；這個欄位是這次才加的，**使用者已經做好的那
+      份 `depth_calibration.json` 沒有這個值**，`to_pixel()` 會丟例外要求
+      重新校正（`to_platform_mm()`，也就是球偵測本身的換算，不受影響，不
+      需要重新校正）。
+    - `viz.py` 新增 `draw_target()`（跟 heatmap.py 的 `TARGET_COLOR` 同一
+      個顏色，鏡頭視窗跟 ToF 熱圖的目標十字看起來一致）。`worker.py` 的
+      `CameraWorker` 新增 `set_target()`（執行緒安全設定/清除目標點）；
+      `heatmap.py` 的 `App` 新增 `update_camera_target()`（`poll_camera()`
+      每幀呼叫），邏輯整段從 `center()` 畫 ToF 熱圖目標十字那段複製過來
+      （`mode==0` 固定目標、`mode==5` 用 STAT 的 `orbit_angle`/
+      `orbit_settling` 算瞬時目標、其他模式清成 `None`），只是不必換算成
+      格點座標。刻意不綁 `camera_active`——目標點跟目前實際驅動 PID 的來
+      源無關，即使來源是 IR，鏡頭預覽照樣能疊出來對照。
+    - 驗證：`ruff format`/`ruff check`/`mypy` 全部通過（10 個檔案）。合成
+      數學測試：`Calibration.to_pixel` 對 5 個校正點反推誤差 0（homography
+      互逆理論上就該精確）；`DepthCalibration.to_pixel`/`to_platform_mm`
+      在 4 組旋轉/翻轉組合（含同時翻轉+旋轉）下 round-trip 誤差 <1e-6；
+      舊校正檔缺 `reference_distance_mm` 時 `to_pixel()` 正確丟出
+      `RuntimeError`，`to_platform_mm()` 不受影響。**實機部分**：直接用
+      這台機器上 `/dev/video2` 對著真實平台（球是橘色乒乓球，跟使用者現場
+      校正用的是同一顆）拍一幀真實畫面，合成一個校正、呼叫 `to_pixel()`
+      疊上目標十字，截圖確認球的偵測圈（綠）、目標十字（洋紅）正確分開顯
+      示在同一張真實畫面上（不是純數學驗證，是真的鏡頭幀）；另外用
+      `DemoLink` + `App` + 真實 `CameraWorker` 跑過完整整合（送 `r`/`g`/
+      `q`/`l` 指令），確認 `update_camera_target()` 在 `MODE_BALL` 回傳固
+      定目標、`MODE_ORBIT` 回傳隨時間變化的瞬時目標、切回 `MODE_TILT` 後正
+      確清成 `None`。**沒有在使用者的真實平台上實際看過 annotated 視窗裡
+      目標十字跟著繞圈球移動**（這次驗證分成「真實畫面疊圖」與「目標點計
+      算邏輯」兩段，沒有同時具備真實平台+即時韌體連線的整合測試環境），上
+      機後請用 `q` 指令實際觀察十字會不會正確跟著移動。

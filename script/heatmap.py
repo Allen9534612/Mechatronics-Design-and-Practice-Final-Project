@@ -2140,12 +2140,37 @@ class App:
                 r.text(ln, bx + 14 * s, ly, 12 * s, TEXT if ui.hint else DIM, "tl")
                 ly += 17 * s
 
+    def update_camera_target(self):
+        """算出目前（PID 自動平衡的固定目標，或繞圈模式隨時間移動的瞬時目
+        標）的平台 mm 座標，交給 CameraWorker 畫在 annotated 預覽視窗上。跟
+        center() 畫 ToF 熱圖目標十字用同一套邏輯（見那邊的註解），只是這裡
+        不必換算成格點座標，直接給 mm。不受 camera_active 影響——即使目前
+        是 IR 來源在驅動 PID，目標點本身跟來源無關，鏡頭預覽照樣可以疊出來
+        對照。"""
+        stat = self.tel.snapshot()["stat"]
+        target_mm = None
+        if stat and int(stat["mode"]) in (0, 5):
+            tgx, tgy = stat["tx"], stat["ty"]
+            if int(stat["mode"]) == 5:
+                ang = (
+                    0.0
+                    if stat.get("orbit_settling", 0) >= 0.5
+                    else math.radians(stat.get("orbit_angle", 0.0))
+                )
+                tgx += self.orbit_radius * math.cos(ang)
+                tgy += self.orbit_radius * math.sin(ang)
+            target_mm = (tgx, tgy)
+        self.camera.set_target(target_mm)
+
     def poll_camera(self):
-        """鏡頭啟用時，依 camera_rate 節流把最新偵測結果送給韌體。送出用
-        send_quiet()（不是 send()）——這個頻率（預設 30Hz）遠高於其他指令，
-        進訊息紀錄只會洗版，連線狀態已經有 tel.status/tel.connected 在追
-        蹤，不需要逐筆記錄。"""
-        if self.camera is None or not self.camera_active:
+        """鏡頭啟用時，依 camera_rate 節流把最新偵測結果送給韌體，並更新要
+        畫在預覽視窗上的目標點。送出用 send_quiet()（不是 send()）——這個頻
+        率（預設 30Hz）遠高於其他指令，進訊息紀錄只會洗版，連線狀態已經有
+        tel.status/tel.connected 在追蹤，不需要逐筆記錄。"""
+        if self.camera is None:
+            return
+        self.update_camera_target()
+        if not self.camera_active:
             return
         now = time.time()
         if now - self.camera_last_send < self.camera_min_interval:

@@ -44,6 +44,7 @@ class DepthCalibration:
         rotation_deg: float = 0.0,
         flip_x: bool = False,
         flip_y: bool = False,
+        reference_distance_mm: float | None = None,
     ):
         self.focal_px = focal_px
         self.ball_diameter_mm = ball_diameter_mm
@@ -51,6 +52,12 @@ class DepthCalibration:
         self.rotation_deg = rotation_deg
         self.flip_x = flip_x
         self.flip_y = flip_y
+        # 校正當下量到的那個距離，當成「平台表面」的深度基準——畫目標點
+        # （PID 的固定目標、繞圈的瞬時目標）這種理論座標時，沒有實際偵測到
+        # 的球可以量視覺直徑反推深度，只能假設目標跟球一樣躺在平台表面，用
+        # 這個校正時記住的距離當深度，見 to_pixel()。舊版（這個欄位加入前）
+        # 存的校正檔沒有這個值，to_pixel() 會直接丟例外要求重新校正。
+        self.reference_distance_mm = reference_distance_mm
 
     @property
     def calibrated(self) -> bool:
@@ -73,7 +80,15 @@ class DepthCalibration:
         if distance_mm <= 0:
             raise ValueError("參考距離必須大於 0")
         focal_px = diameter_px * distance_mm / ball_diameter_mm
-        return cls(focal_px, ball_diameter_mm, origin_px, rotation_deg, flip_x, flip_y)
+        return cls(
+            focal_px,
+            ball_diameter_mm,
+            origin_px,
+            rotation_deg,
+            flip_x,
+            flip_y,
+            reference_distance_mm=distance_mm,
+        )
 
     def to_platform_mm(self, det: Detection) -> tuple[float, float]:
         if self.focal_px is None:
@@ -95,6 +110,37 @@ class DepthCalibration:
         ry = x_mm * math.sin(r) + y_mm * math.cos(r)
         return rx, ry
 
+    def to_pixel(self, x_mm: float, y_mm: float) -> tuple[float, float]:
+        """`to_platform_mm()` 的反方向：把一個理論上的平台 mm 座標（PID 的固
+        定目標、繞圈的瞬時目標，不是實際偵測到的球）換算回像素座標，給預覽
+        視窗畫目標點用。
+
+        跟偵測到的球不同，理論目標點沒有自己的視覺直徑可以反推深度，只能
+        假設它跟校正時的球一樣躺在平台表面，用 `reference_distance_mm`
+        （校正當下記錄的那個距離）當深度——這個假設在球離開校正高度時
+        （例如彈跳）會有誤差，但 PID 固定目標/繞圈目標本來就定義在平台
+        表面，符合這個假設。
+        """
+        if self.focal_px is None:
+            raise RuntimeError("尚未校正，請先執行 --calibrate-depth 或指定校正檔")
+        if self.reference_distance_mm is None:
+            raise RuntimeError(
+                "這份校正檔沒有記錄參考距離（舊版校正檔），無法換算目標點像"
+                "素位置，請重新執行一次深度校正"
+            )
+        r = math.radians(-self.rotation_deg)
+        x_mm, y_mm = (
+            x_mm * math.cos(r) - y_mm * math.sin(r),
+            x_mm * math.sin(r) + y_mm * math.cos(r),
+        )
+        if self.flip_x:
+            x_mm = -x_mm
+        if self.flip_y:
+            y_mm = -y_mm
+        dx_px = x_mm * self.focal_px / self.reference_distance_mm
+        dy_px = y_mm * self.focal_px / self.reference_distance_mm
+        return dx_px + self.origin_px[0], dy_px + self.origin_px[1]
+
     def save(self, path: str = DEFAULT_PATH) -> None:
         assert self.focal_px is not None
         with open(path, "w", encoding="utf-8") as f:
@@ -106,6 +152,7 @@ class DepthCalibration:
                     "rotation_deg": self.rotation_deg,
                     "flip_x": self.flip_x,
                     "flip_y": self.flip_y,
+                    "reference_distance_mm": self.reference_distance_mm,
                 },
                 f,
                 indent=2,
@@ -122,6 +169,7 @@ class DepthCalibration:
             data["rotation_deg"],
             data["flip_x"],
             data["flip_y"],
+            reference_distance_mm=data.get("reference_distance_mm"),
         )
 
     @classmethod

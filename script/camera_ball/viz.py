@@ -78,3 +78,18 @@ def mask_to_bgr_with_trail(mask: np.ndarray, trail: Trail | None = None) -> np.n
     if trail is not None:
         trail.draw(vis)
     return vis
+
+
+# 跟 heatmap.py 的 TARGET_COLOR（RGB 217,90,255）同一個顏色，鏡頭視窗跟 ToF
+# 熱圖都用它代表「目標點」（PID 的固定目標、繞圈的瞬時目標），不是偵測到的
+# 球本身（球的偵測圈另外用綠色，見 draw_annotated()），避免兩者混淆。
+TARGET_COLOR = (255, 90, 217)  # BGR
+
+
+def draw_target(img: np.ndarray, px: float, py: float, radius: int = 10) -> None:
+    """在 img 上畫一個目標點十字（原地修改）。畫在畫面外（例如目標點超出鏡頭
+    視野）時 cv2 會自動裁切，不用額外判斷邊界。"""
+    x, y = round(px), round(py)
+    cv2.circle(img, (x, y), radius, TARGET_COLOR, 2)
+    cv2.line(img, (x - radius, y), (x + radius, y), TARGET_COLOR, 1)
+    cv2.line(img, (x, y - radius), (x, y + radius), TARGET_COLOR, 1)

@@ -114,6 +114,17 @@ class CameraWorker:
         )
         self._running = False
         self._thread: threading.Thread | None = None
+        # 目標點（PID 的固定目標、繞圈的瞬時目標）的平台 mm 座標，由呼叫端
+        # （heatmap.py，看得到韌體 STAT 的 mode/tx/ty/orbit_angle）每幀更新；
+        # None 表示目前模式沒有目標點可畫（例如指定傾角模式）。跟偵測結果
+        # 分開一把鎖，寫入頻率跟偵測迴圈不同步，不必互相等待。
+        self._target_lock = threading.Lock()
+        self._target_mm: tuple[float, float] | None = None
+
+    def set_target(self, target_mm: tuple[float, float] | None) -> None:
+        """設定（或清除，傳 None）目前要畫在 annotated 視窗上的目標點。"""
+        with self._target_lock:
+            self._target_mm = target_mm
 
     def start(self) -> None:
         self.tracker.open()
@@ -205,8 +216,18 @@ class CameraWorker:
                 cv2.imshow(
                     "camera_ball mask", viz.mask_to_bgr_with_trail(mask, self.trail)
                 )
-                cv2.imshow(
-                    "camera_ball annotated",
-                    viz.draw_annotated(frame, det, text, self.trail),
-                )
+                annotated = viz.draw_annotated(frame, det, text, self.trail)
+                with self._target_lock:
+                    target_mm = self._target_mm
+                if target_mm is not None and calibrated:
+                    try:
+                        tx_px, ty_px = self.calib.to_pixel(*target_mm)
+                        viz.draw_target(annotated, tx_px, ty_px)
+                    except (RuntimeError, AttributeError):
+                        # 沒有 to_pixel()（理論上兩種校正類別都有）或校正檔
+                        # 缺參考距離（depth 校正的舊檔，見
+                        # DepthCalibration.to_pixel() 的說明）：畫不出來就不
+                        # 畫，不影響其他偵測/追蹤功能。
+                        pass
+                cv2.imshow("camera_ball annotated", annotated)
                 cv2.waitKey(1)
