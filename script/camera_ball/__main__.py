@@ -2,10 +2,13 @@
 
 用法（在 script/ 目錄下執行，見套件 docstring）：
     python -m camera_ball --list-devices          # 先確認要用哪個 /dev/videoN
-    python -m camera_ball --device /dev/video2 --calibrate
-    python -m camera_ball --device /dev/video2     # 校正過一次後，之後直接追蹤
+    python -m camera_ball --device /dev/video2 --pick-color --calibrate
+    python -m camera_ball --device /dev/video2     # 都校正過一次後，之後直接追蹤
 
-一次只能有一個程式佔用序列埠：追蹤鏡頭時請先關掉 heatmap.py（或反之）。
+追蹤時會開三個預覽視窗：camera_ball raw（原始畫面）、camera_ball mask（色相
+二值化後的遮罩）、camera_ball annotated（標註出算出的球位置），方便確認偵測
+對不對。一次只能有一個程式佔用序列埠：追蹤鏡頭時請先關掉 heatmap.py（或
+反之）。
 """
 
 from __future__ import annotations
@@ -15,17 +18,18 @@ import sys
 import time
 
 import cv2
+import numpy as np
 
-from . import calibration, serial_link
-from .tracker import BallTracker, list_devices
+from . import calibration, color, serial_link
+from .tracker import BallTracker, Detection, list_devices
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="camera_ball",
         description=(
-            "720p30fps 鏡頭二值化球位置追蹤，取代/輔助 VL53L7CX 的球位置估測"
-            "（韌體端見 include/Config.h 的 i/e 指令、src/main.cpp 的 "
+            "720p30fps 鏡頭色彩二值化球位置追蹤，取代/輔助 VL53L7CX 的球位置"
+            "估測（韌體端見 include/Config.h 的 i/e 指令、src/main.cpp 的 "
             "BallSource）。"
         ),
     )
@@ -40,17 +44,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--fps", type=int, default=30)
+
     p.add_argument(
-        "--threshold",
-        type=int,
-        default=None,
-        help="二值化門檻 0~255；預設用 Otsu 自動門檻",
-    )
-    p.add_argument(
-        "--invert",
+        "--pick-color",
         action="store_true",
-        help="球比背景暗時加這個（預設假設球比背景亮）",
+        help="先互動選取球的顏色（在預覽視窗點一下球），再開始後續流程",
     )
+    p.add_argument(
+        "--color-profile",
+        default=color.DEFAULT_PATH,
+        help="顏色設定檔路徑（預設跟套件放在一起）",
+    )
+    p.add_argument("--hue", type=int, default=None, help="手動指定色相 0~179，略過點選")
+    p.add_argument(
+        "--hue-tolerance", type=int, default=12, help="色相容許範圍（+-，預設 12）"
+    )
+    p.add_argument("--sat-min", type=int, default=80, help="飽和度下限 0~255")
+    p.add_argument("--val-min", type=int, default=60, help="明度下限 0~255")
+
     p.add_argument(
         "--min-area", type=float, default=50.0, help="合格輪廓最小面積（像素^2）"
     )
@@ -66,12 +77,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="送給韌體的最高頻率 Hz，0=不限制（每幀都送）",
     )
     p.add_argument(
-        "--calibrate", action="store_true", help="先執行互動式校正，再開始追蹤"
+        "--calibrate", action="store_true", help="先執行互動式位置校正，再開始追蹤"
     )
     p.add_argument(
         "--calibration",
         default=calibration.DEFAULT_PATH,
-        help="校正檔路徑（預設跟套件放在一起）",
+        help="位置校正檔路徑（預設跟套件放在一起）",
     )
     p.add_argument(
         "--no-preview", action="store_true", help="不開預覽視窗（例如沒有螢幕環境）"
@@ -91,15 +102,83 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _draw_overlay(frame, det, text):
+def _draw_annotated(frame: np.ndarray, det: Detection, text: str) -> np.ndarray:
     vis = frame.copy()
     if det.present:
         cv2.circle(
             vis, (int(det.px), int(det.py)), max(int(det.radius), 2), (0, 255, 0), 2
         )
-        cv2.circle(vis, (int(det.px), int(det.py)), 3, (0, 0, 255), -1)
-    cv2.putText(vis, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        cv2.circle(vis, (int(det.px), int(det.py)), 4, (0, 0, 255), -1)
+    if text:
+        cv2.putText(
+            vis, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2
+        )
     return vis
+
+
+def _show_views(raw: np.ndarray, mask: np.ndarray, det: Detection, text: str) -> None:
+    """同時顯示原始畫面、二值化遮罩、標註球位置後的畫面。"""
+    cv2.imshow("camera_ball raw", raw)
+    cv2.imshow("camera_ball mask", mask)
+    cv2.imshow("camera_ball annotated", _draw_annotated(raw, det, text))
+
+
+def run_color_pick(tracker: BallTracker, out_path: str) -> color.ColorProfile | None:
+    """互動選色：在預覽視窗點一下球所在的位置，取樣該點的色相當目標顏色。
+
+    即時用剛取樣的顏色重算遮罩讓使用者立刻看到效果，覺得可以再按 SPACE 確認
+    存檔；ESC 放棄（保留呼叫前的顏色設定，通常是尚未設定）。
+    """
+    print(
+        "== 顏色校正 ==\n"
+        "在「camera_ball raw」視窗裡點一下球本體（盡量點中間，避開反光的亮點），"
+        "滑鼠移到哪就會即時預覽那個顏色的遮罩；滿意後按 SPACE 確認存檔，ESC 放棄。"
+    )
+    picked = {"bgr": None}
+
+    def on_mouse(event, x, y, _flags, _userdata):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            picked["bgr"] = (x, y)
+
+    cv2.namedWindow("camera_ball raw")
+    cv2.setMouseCallback("camera_ball raw", on_mouse)
+
+    saved_hue = tracker.hue
+    while True:
+        ok, frame = tracker.read_frame()
+        if not ok:
+            continue
+        if picked["bgr"] is not None:
+            x, y = picked["bgr"]
+            if 0 <= y < frame.shape[0] and 0 <= x < frame.shape[1]:
+                hue = tracker.set_color_from_bgr(tuple(int(c) for c in frame[y, x]))
+                print(f"已取樣：({x},{y}) -> hue={hue}")
+            picked["bgr"] = None
+
+        if tracker.hue is not None:
+            try:
+                mask, _ = tracker.binarize(frame)
+            except RuntimeError:
+                mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+            text = f"hue={tracker.hue} (點擊 raw 視窗取樣，SPACE 確認 ESC 放棄)"
+        else:
+            mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+            text = "尚未取樣，請點擊 raw 視窗裡的球"
+        det = Detection(present=False)
+        _show_views(frame, mask, det, text)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == 27:  # ESC
+            tracker.hue = saved_hue
+            print("已放棄顏色校正")
+            return None
+        if key == 32 and tracker.hue is not None:  # SPACE
+            profile = color.ColorProfile(
+                tracker.hue, tracker.hue_tolerance, tracker.sat_min, tracker.val_min
+            )
+            profile.save(out_path)
+            print(f"顏色校正完成，已存到 {out_path}")
+            return profile
 
 
 def run_calibration(
@@ -111,7 +190,7 @@ def run_calibration(
     套 mm 座標，鏡頭追蹤到的球位置才能直接接到現有的 PID/目標點邏輯上。
     """
     print(
-        "== 鏡頭校正 ==\n"
+        "== 位置校正 ==\n"
         "依序把球放到已知的平台座標 (mm) 上，輸入座標後在預覽視窗按 SPACE 記錄；"
         "至少需要 4 點，建議 5~8 點分散在盤面各處。輸入空字串結束並計算。"
     )
@@ -146,8 +225,7 @@ def run_calibration(
                 continue
             det, mask = tracker.detect(frame)
             text = f"target mm=({mx:.1f},{my:.1f})  SPACE=capture  ESC=skip"
-            cv2.imshow("camera_ball calibration", _draw_overlay(frame, det, text))
-            cv2.imshow("camera_ball mask", mask)
+            _show_views(frame, mask, det, text)
             key = cv2.waitKey(1) & 0xFF
             if key == 27:  # ESC
                 break
@@ -155,7 +233,7 @@ def run_calibration(
                 if det.present:
                     captured = (det.px, det.py)
                     break
-                print("這一幀沒偵測到球，再對準一點或檢查門檻設定")
+                print("這一幀沒偵測到球，再對準一點或檢查顏色/面積設定")
         if captured:
             points_px.append(captured)
             points_mm.append((mx, my))
@@ -219,8 +297,7 @@ def run_tracking(
                     text = f"present px=({det.px:.0f},{det.py:.0f}) 未校正 area={det.area:.0f}"
                 else:
                     text = "no ball"
-                cv2.imshow("camera_ball", _draw_overlay(frame, det, text))
-                cv2.imshow("camera_ball mask", mask)
+                _show_views(frame, mask, det, text)
                 if cv2.waitKey(1) & 0xFF == 27:
                     break
     except KeyboardInterrupt:
@@ -237,13 +314,21 @@ def main(argv: list[str] | None = None) -> int:
         list_devices()
         return 0
 
+    profile = color.ColorProfile.try_load(args.color_profile)
+    if args.hue is not None:
+        profile = color.ColorProfile(
+            args.hue, args.hue_tolerance, args.sat_min, args.val_min
+        )
+
     tracker = BallTracker(
         args.device,
         args.width,
         args.height,
         args.fps,
-        args.threshold,
-        args.invert,
+        profile.hue,
+        profile.hue_tolerance,
+        profile.sat_min,
+        profile.val_min,
         args.min_area,
         args.max_area,
     )
@@ -255,13 +340,19 @@ def main(argv: list[str] | None = None) -> int:
 
     link: serial_link.FirmwareLink | None = None
     try:
+        if args.pick_color or not profile.is_set:
+            picked = run_color_pick(tracker, args.color_profile)
+            if picked is None and not profile.is_set:
+                print("錯誤：尚未設定目標顏色，無法偵測，結束程式", file=sys.stderr)
+                return 1
+
         calib = calibration.Calibration.try_load(args.calibration)
         if args.calibrate or not calib.calibrated:
             result = run_calibration(tracker, args.calibration)
             if result is not None:
                 calib = result
         if not calib.calibrated:
-            print("警告：尚未校正，偵測到的球只會顯示像素座標，不會送給韌體。")
+            print("警告：尚未校正位置，偵測到的球只會顯示像素座標，不會送給韌體。")
 
         if not args.dry_run:
             try:

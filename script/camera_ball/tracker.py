@@ -1,4 +1,11 @@
-"""攝影機擷取與二值化球心偵測。
+"""攝影機擷取與色彩二值化球心偵測。
+
+改用色相（hue）+ 飽和度/明度下限做二值化，取代原本的灰階亮度門檻：單純比較
+亮度在背景明暗不均時很容易誤判（實測：辦公室天花板的窗戶比測試用的黃色衛生
+紙包還亮，Otsu 自動門檻會選到窗戶而不是目標物）。只要球本身有夠高的飽和度
+（不是灰/白/黑），用色相辨識對背景亮度變化更穩健——背景就算很亮，只要偏灰階
+（低飽和度）就不會被誤判成目標顏色。目標色相由 color.py 的 ColorProfile 設
+定（互動點選或存檔讀取），不是這個檔案的責任。
 
 720p30fps 的 USB 攝影機預設（YUYV）常常被驅動限制在 10fps，必須明確指定
 MJPG 編碼才能拿到真正的 30fps（已用這台 dev 機器的 Microdia 鏡頭實測確認：
@@ -26,7 +33,7 @@ class Detection:
 
 
 class BallTracker:
-    """開啟攝影機、對每一幀做二值化並找出最大的合格輪廓當作球。"""
+    """開啟攝影機、依色相二值化並找出最大的合格輪廓當作球。"""
 
     def __init__(
         self,
@@ -34,17 +41,22 @@ class BallTracker:
         width: int = 1280,
         height: int = 720,
         fps: int = 30,
-        threshold: int | None = None,
-        invert: bool = False,
+        hue: int | None = None,
+        hue_tolerance: int = 12,
+        sat_min: int = 80,
+        val_min: int = 60,
         min_area: float = 50.0,
         max_area: float = 200000.0,
     ):
         self.device = device
         self.width, self.height, self.fps = width, height, fps
-        # threshold 為 None 時用 Otsu 自動門檻；invert=True 給「球比背景暗」
-        # 的情況用（預設假設球比背景亮）。
-        self.threshold = threshold
-        self.invert = invert
+        # hue 為 None 代表尚未校正顏色：binarize() 會丟例外，呼叫端要先用
+        # set_color_from_bgr()（或 color.ColorProfile）設定一次。OpenCV 的
+        # hue 範圍是 0~179（半圓，不是一般認知的 0~359）。
+        self.hue = hue
+        self.hue_tolerance = hue_tolerance
+        self.sat_min = sat_min
+        self.val_min = val_min
         self.min_area = min_area
         self.max_area = max_area
         self.cap: cv2.VideoCapture | None = None
@@ -75,19 +87,33 @@ class BallTracker:
             raise RuntimeError("鏡頭尚未開啟，請先呼叫 open()")
         return self.cap.read()
 
+    def set_color_from_bgr(self, bgr: tuple[int, int, int]) -> int:
+        """從一個 BGR 樣本（例如使用者點在球上的一點）設定目標色相，回傳設定
+        的 hue 值（0~179），方便呼叫端印出來確認。"""
+        sample = np.array([[bgr]], dtype=np.uint8)
+        hsv = cv2.cvtColor(sample, cv2.COLOR_BGR2HSV)[0][0]
+        self.hue = int(hsv[0])
+        return self.hue
+
     def binarize(self, frame: np.ndarray):
-        """灰階 + 二值化 + 簡單去雜訊，回傳 (mask, 輪廓列表)。"""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (5, 5), 0)
-        flag = cv2.THRESH_BINARY_INV if self.invert else cv2.THRESH_BINARY
-        if self.threshold is None:
-            flag |= cv2.THRESH_OTSU
-            thresh_value = 0
-        else:
-            thresh_value = self.threshold
-        _, mask = cv2.threshold(gray, thresh_value, 255, flag)
-        # 開運算去掉單一雜訊像素，避免被當成一堆小輪廓拖慢 findContours。
+        """依色相二值化 + 簡單去雜訊/補洞，回傳 (mask, 輪廓列表)。"""
+        if self.hue is None:
+            raise RuntimeError("尚未設定目標顏色，請先做顏色校正（--pick-color）")
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        h = hsv[:, :, 0].astype(np.int16)
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        # hue 是環狀座標（179 的下一個是 0，例如紅色常跨在兩端），用最短角
+        # 距離判斷，否則紅色球會在 hue=0 附近被切成兩塊、各自面積不足。
+        diff = np.abs(h - self.hue)
+        diff = np.minimum(diff, 180 - diff)
+        mask = (
+            (diff <= self.hue_tolerance) & (s >= self.sat_min) & (v >= self.val_min)
+        ).astype(np.uint8) * 255
+        # 開運算去掉單一雜訊像素；閉運算補掉色塊內部因反光造成的小洞，避免
+        # findContours 把一顆球切成好幾塊不合格的小輪廓。
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         return mask, contours
 

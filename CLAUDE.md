@@ -116,18 +116,25 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
   跟 ToF 完全獨立、可切換的另一種球位置依據），不依賴 pygame/moderngl，只用
   opencv-python + pyserial，避免跟 `heatmap.py` 的重量級 GUI 依賴耦合在一起。
   `tracker.py`：開攝影機（`CAP_PROP_FOURCC` 必須設 MJPG 才能拿到真正 30fps，
-  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、灰階二值化
-  （固定門檻或 Otsu 自動門檻，`--invert` 給「球比背景暗」的情況）、
-  找最大的合格輪廓用影像矩算形心。`calibration.py`：像素→平台 mm 的透視變
-  換（homography，`cv2.findHomography`，至少 4 組對應點），校正點用的 mm
-  座標要跟既有的 `g`/`t` 指令同一套（盤面中心為原點），這樣鏡頭量到的位置才
-  能直接接上現有的 PID/目標點邏輯；校正完成後韌體不再對鏡頭來源套用
-  `SENSOR_ROTATION_DEG`/`SENSOR_FLIP_X/Y`（那是給 ToF 座標用的，鏡頭的透視
-  校正已經做完全部的座標轉換）。`serial_link.py`：跟 `heatmap.py` 功能類似但
-  獨立實作的最小序列埠橋接（`find_port()` 偵測邏輯相同，見該函式說明），送
-  `i cam`/`i ir` 切換來源、`e x y`/`e none` 持續推送偵測結果。`__main__.py`：
-  `python -m camera_ball`（在 `script/` 目錄下執行）的 CLI，`--calibrate`
-  進互動式校正（把球放到已知 mm 座標、按 SPACE 記錄），其餘參數見 `--help`。
+  驅動預設的 YUYV 在這台 dev 機器上實測只給 10fps）、依色相（hue）+ 飽和度
+  /明度下限二值化（`color.py` 的 `ColorProfile` 設定目標色相，不是單純灰階
+  亮度門檻——實測背景比目標物亮時單純亮度門檻會選錯，色相對這種情況更穩
+  健），找最大的合格輪廓用影像矩算形心。`color.py`：色相設定的存檔/讀檔，
+  跟下面的幾何校正是分開的兩個檔案（`color.json`/`calibration.json`），換球
+  顏色或光源不需要重做位置校正、反之亦然。`calibration.py`：像素→平台 mm
+  的透視變換（homography，`cv2.findHomography`，至少 4 組對應點），校正點
+  用的 mm 座標要跟既有的 `g`/`t` 指令同一套（盤面中心為原點），這樣鏡頭量
+  到的位置才能直接接上現有的 PID/目標點邏輯；校正完成後韌體不再對鏡頭來源
+  套用 `SENSOR_ROTATION_DEG`/`SENSOR_FLIP_X/Y`（那是給 ToF 座標用的，鏡頭的
+  透視校正已經做完全部的座標轉換）。`serial_link.py`：跟 `heatmap.py` 功能
+  類似但獨立實作的最小序列埠橋接（`find_port()` 偵測邏輯相同，見該函式說
+  明），送 `i cam`/`i ir` 切換來源、`e x y`/`e none` 持續推送偵測結果。
+  `__main__.py`：`python -m camera_ball`（在 `script/` 目錄下執行）的 CLI，
+  `--pick-color` 進互動選色（在預覽視窗點一下球、即時看遮罩效果，SPACE 確
+  認存檔）、`--calibrate` 進互動式位置校正（把球放到已知 mm 座標、按 SPACE
+  記錄），兩者都沒做過時會在啟動時自動觸發；追蹤與兩種校正期間都同時開三個
+  預覽視窗（`camera_ball raw`/`mask`/`annotated`：原始畫面、二值化後的遮
+  罩、標註出算出的球位置），方便確認偵測對不對。其餘參數見 `--help`。
   **一次只能有一個程式佔用序列埠**：用鏡頭追蹤時請先關掉 `heatmap.py`（或
   反之）；目前兩者尚未整合成同一個 GUI。
 - 韌體端的 `BallSource`（`i`/`e` 指令）：`i ir`/`i cam` 切換 `main.cpp` 的全域
@@ -1122,3 +1129,51 @@ This is a PlatformIO project (`platformio.ini` at the repo root). Use the Platfo
     （`include/Config.h`、`src/main.cpp`、已經在 main 完成的那兩個）複製進
     去、在 worktree 裡完成 `heatmap.py`/`requirements.txt`/新套件的編輯與
     驗證、再把全部結果複製回 main、刪除 worktree。
+- 2026-12-09（接續）：`camera_ball` 改用彩度（色相）辨識取代灰階亮度門檻，
+  並新增三個即時預覽視窗（原始畫面／二值化後遮罩／標註球位置）。使用者看過
+  上一版後提出兩個改動：(1) 換成色相辨識——起因是當時用這台 dev 機器的鏡頭
+  對空景做二值化測試時，Otsu 自動門檻會選到畫面裡最亮的物體（辦公室天花板
+  的窗戶），而不是實際目標物（黃色衛生紙包），證實純亮度門檻在背景明暗不均
+  時不可靠；(2) 希望能直接看到原始畫面、二值化畫面、標註出球位置的畫面，不
+  只是追蹤時才看得到。
+  - `tracker.py` 的 `BallTracker.binarize()` 整個換掉：拿掉 `threshold`/
+    `invert` 參數，改成 `hue`/`hue_tolerance`/`sat_min`/`val_min`——轉
+    HSV 後，用跟目標色相的環狀距離（`min(|h-hue|, 180-|h-hue|)`，避免紅色
+    這種跨在 hue=0/179 兩端的顏色被切成兩塊）配合飽和度/明度下限決定要不要
+    算進遮罩，而不是單純比較哪邊比較亮。新增 `set_color_from_bgr()`：給一個
+    BGR 樣本（例如使用者點在球上的一點）換算成 hue 並設定。新增
+    `color.py` 的 `ColorProfile`（存檔/讀檔 hue/hue_tolerance/sat_min/
+    val_min），刻意跟 `calibration.py` 的幾何校正分開存成兩個檔案
+    （`color.json`/`calibration.json`）——換一顆顏色不同的球、或光源變了，
+    只需要重做顏色校正，不必重做位置校正，反之亦然。
+  - `__main__.py` 新增 `run_color_pick()`：開一個視窗，滑鼠左鍵點哪裡就取樣
+    那個像素當目標色相，即時用新色相重算遮罩讓使用者馬上看到效果，覺得可以
+    再按 SPACE 存檔、ESC 放棄（還原成呼叫前的設定）。跟位置校正
+    （`run_calibration()`）一樣，沒有顏色設定檔時啟動會自動進這個流程；也可
+    以用 `--hue`/`--hue-tolerance`/`--sat-min`/`--val-min` 直接從指令列指
+    定、跳過點選。EOF（非互動環境，例如用 `timeout` 跑測試時沒有終端機可輸
+    入）在位置校正的 `input()` 已經處理過，這次重新確認同一個 try/except
+    仍然涵蓋新流程（顏色校正本身不經過 `input()`，不受影響）。
+  - 新增共用的 `_show_views()`：追蹤迴圈、顏色校正迴圈、位置校正迴圈三處都
+    呼叫它，同時開三個視窗——`camera_ball raw`（原始畫面）、`camera_ball
+    mask`（二值化後的遮罩）、`camera_ball annotated`（標註出算出的球位
+    置，圈出輪廓＋十字標記形心＋文字說明目前狀態）。之前只有追蹤迴圈開兩個
+    視窗（標註畫面＋遮罩），現在三個迴圈都一致、都多一個原始畫面視窗。
+  - 修了一個寫 `set_color_from_bgr()` 時的型別錯誤（`mypy` 抓到）：一開始
+    寫成 `np.uint8([[list(bgr)]])`——`np.uint8` 是純量型別的建構子，不是
+    陣列建構子，餵巢狀 list 進去不會得到預期的 1x1x3 陣列，`cv2.cvtColor()`
+    後續呼叫的型別也對不上。改成 `np.array([[bgr]], dtype=np.uint8)` 才是
+    正確建立陣列的寫法。
+  - 驗證：`ruff format`/`ruff check`/`mypy` 全部通過（7 個檔案）。合成影像
+    測試（亮背景＋低飽和度的乒乓球大小橘色球，確認不會誤判成球；hue 環狀邊
+    界測試，紅色球 hue≈0 時偵測位置誤差 <2 像素；未設定顏色時 `detect()`
+    正確丟出 `RuntimeError`；`ColorProfile` 存檔/讀檔 round-trip 正確）。
+    **真的用這台機器上 `/dev/video2` 的實體鏡頭**分別跑過：(a) 已有顏色/
+    位置校正檔、`--dry-run` 開三視窗追蹤迴圈 4 秒無例外；(b) 刻意指向不存
+    在的顏色設定檔，觸發 `run_color_pick()` 的互動迴圈（含滑鼠回呼、即時遮
+    罩重算）跑 4 秒無例外。這台機器上沒有一顆顏色固定、確實是球的物體可以
+    實際點選測試完整的「選色→看到遮罩正確圈出球→確認」流程，**色相/飽和
+    度/明度的預設值（`hue_tolerance=12`、`sat_min=80`、`val_min=60`）都只
+    是起始猜測**，上機時請用 `--pick-color` 的即時遮罩預覽確認圈得準不準，
+    太鬆（遮罩圈到背景）就調高 `--sat-min`/`--val-min` 或調低
+    `--hue-tolerance`，太嚴（球本身被遮罩漏掉一角）就反過來調。
