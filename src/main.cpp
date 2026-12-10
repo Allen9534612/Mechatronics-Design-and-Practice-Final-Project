@@ -139,7 +139,7 @@ uint32_t ballFrameMs = 0;
 // 是平台座標 mm。camFrameMs 比照 ballFrameMs，只在「偵測到球」的 e 指令更新；
 // camLastMsgMs 則是任何 e 指令都更新，用來判斷 host 是否還活著（見 Config.h
 // 的 CAMERA_BALL_TIMEOUT_MS）。
-BallSource ballSource = BALL_SOURCE_IR;
+BallSource ballSource = BALL_SOURCE_CAMERA;
 BallReading camBall = {false, 0.0f, 0.0f};
 uint32_t camFrameMs = 0;
 uint32_t camLastMsgMs = 0;

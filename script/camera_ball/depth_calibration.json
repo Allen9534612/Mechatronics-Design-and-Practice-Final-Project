@@ -1,0 +1,12 @@
+{
+    "focal_px": 659.587544631958,
+    "ball_diameter_mm": 40.0,
+    "origin_px": [
+        668.5152743593455,
+        339.27880367304135
+    ],
+    "rotation_deg": 0.0,
+    "flip_x": false,
+    "flip_y": true,
+    "reference_distance_mm": 117.0
+}

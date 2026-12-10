@@ -1,0 +1,6 @@
+{
+    "hue": 16,
+    "hue_tolerance": 6,
+    "sat_min": 80,
+    "val_min": 60
+}

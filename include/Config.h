@@ -70,7 +70,7 @@ static constexpr float BALL_CENTROID_SOFT_MARGIN_LOG10 = 0.3f;
 // 球位置輸出的指數平滑（套在估測器算完之後）：球停在格點邊界時重心會在兩個
 // 離散值間跳動，用濾波平均掉。1.0 = 不濾波；沒偵測到球時重置，避免消失期間
 // 的位移被當成瞬間移動。
-static constexpr float BALL_POSITION_ALPHA = 0.5f;
+static constexpr float BALL_POSITION_ALPHA = 1.0f;
 
 // 單幀突波濾除：單幀跳超過這個距離就丟棄整幀（維持上次濾波值），下一幀還是
 // 跳這麼遠才真的採用；跟指數平滑互補，專擋真正的單幀異常。
@@ -107,7 +107,7 @@ static constexpr uint16_t SERVO_MAX_US = 2500;
 
 // 腳 1/2/3 在 PCA9685 的 channel。俯視逆時針排列：腳 2 在 +X 軸，腳 1 在
 // 120 度，腳 3 在 240 度。
-static constexpr uint8_t SERVO_CHANNEL[3] = {1, 2, 3};
+static constexpr uint8_t SERVO_CHANNEL[3] = {2, 1, 0};
 
 // 伺服角度設定，三層由寬到窄：
 //   SERVO_HARD_*  伺服物理極限，只用於脈寬換算刻度，不是可用範圍。
